@@ -237,6 +237,47 @@ def build_combined_text(output_directory, safe_book_name, book_name, manifest):
     return combined_path
 
 
+def build_epub_from_text(output_directory, safe_book_name, book_name, manifest, author=None):
+    """Build an EPUB from text-mode chapter files (title line, then paragraphs
+    separated by blank lines), for when chapters were downloaded as text for narration."""
+    ok_entries = sorted(
+        (entry["order"], entry["file"], entry["title"])
+        for key, entry in manifest.items()
+        if key != META_KEY and entry.get("status") == "ok" and entry.get("file", "").endswith(".txt")
+    )
+    if not ok_entries:
+        return None
+
+    book = epub.EpubBook()
+    book.set_identifier(safe_book_name)
+    book.set_title(book_name)
+    book.set_language("en")
+    if author:
+        book.add_author(author)
+
+    toc = []
+    for number, (_order, filename, title) in enumerate(ok_entries, start=1):
+        chapter_path = os.path.join(output_directory, filename)
+        if not os.path.exists(chapter_path):
+            continue
+        with open(chapter_path, "r", encoding="utf-8") as f:
+            paragraphs = f.read().split("\n\n")[1:]  # first block is the title line
+        body = "".join(f"<p>{html.escape(p.strip())}</p>" for p in paragraphs if p.strip())
+        chapter_item = epub.EpubHtml(title=title, file_name=f"chap_{number:04d}.xhtml", lang="en")
+        chapter_item.content = f"<h1>{html.escape(title)}</h1>{body}"
+        book.add_item(chapter_item)
+        toc.append(chapter_item)
+
+    book.toc = toc
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav"] + toc
+
+    epub_path = os.path.join(output_directory, f"{safe_book_name}.epub")
+    epub.write_epub(epub_path, book, {})
+    return epub_path
+
+
 def _fetch_and_cache_cover(cover_url, output_directory, headers, log, meta_entry):
     """Download the fiction's cover image once and cache it in the output dir."""
     cached_name = meta_entry.get("cover_file")
@@ -286,6 +327,143 @@ def resolve_start_index(chapter_rows, start_from, base_url):
     return 0, False
 
 
+def prepare_tts(log, tts_voice=None, tts_rate=None, tts_pitch=None, ffmpeg_dir=None):
+    """Check FFmpeg is usable and fill in narration defaults. Returns
+    (voice, rate, pitch), or None (after logging why) if FFmpeg is missing.
+    secondary is imported lazily so scrape-only runs don't need edge-tts."""
+    import secondary
+    if ffmpeg_dir:
+        secondary.set_ffmpeg_dir(ffmpeg_dir)
+    if not secondary.check_ffmpeg_availability():
+        log(
+            "ERROR: FFmpeg (and ffprobe) not found on PATH or in the configured FFmpeg folder. "
+            "Install FFmpeg, add it to your PATH and restart this app/terminal (Windows doesn't apply "
+            "PATH changes to already-running processes), or point directly at its folder via the GUI's "
+            "'FFmpeg folder' field or the --ffmpeg-dir CLI flag."
+        )
+        return None
+    return tts_voice or secondary.DEFAULT_VOICE, tts_rate or "+0%", tts_pitch or "+0Hz"
+
+
+def prepare_book_directory(book_name, base_output_path=None):
+    """Return (safe_book_name, output_directory), creating the directory."""
+    safe_book_name = sanitize_filename(book_name)
+    if base_output_path:
+        output_directory = os.path.join(base_output_path, safe_book_name)
+    else:
+        output_directory = safe_book_name
+    os.makedirs(output_directory, exist_ok=True)
+    return safe_book_name, output_directory
+
+
+def chapter_file_exists(output_directory, cache_dir, output_format, entry):
+    """True if a manifest entry is 'ok' and its text/cache file is still on disk."""
+    if not entry or entry.get("status") != "ok" or not entry.get("file"):
+        return False
+    check_dir = cache_dir if output_format == "epub" else output_directory
+    return os.path.exists(os.path.join(check_dir, entry["file"]))
+
+
+def save_chapter(output_directory, cache_dir, output_format, manifest, chapter_id, order,
+                 file_prefix, chapter_title_raw, p_tags, log, progress=None):
+    """Write one chapter's paragraphs as a .txt file (text mode) or an HTML
+    fragment in the cache (epub mode), and record it in the manifest."""
+    chapter_title = sanitize_filename(chapter_title_raw.replace(" ", "_").replace("/", "-"))
+
+    if output_format == "text":
+        plain_text = "\n\n".join(p.get_text() for p in p_tags).strip()
+        filename = f"{file_prefix}_{chapter_title}.txt"
+        with open(os.path.join(output_directory, filename), "w", encoding="utf-8") as f:
+            f.write(f"{chapter_title_raw}\n\n")
+            f.write(plain_text)
+        log(f"Saved '{chapter_title_raw}'", progress)
+    else:  # epub - cache the chapter, the full book is assembled afterwards
+        filename = f"{file_prefix}_{chapter_title}.html"
+        with open(os.path.join(cache_dir, filename), "w", encoding="utf-8") as f:
+            f.write("".join(str(p) for p in p_tags))
+        log(f"Cached '{chapter_title_raw}' for EPUB assembly", progress)
+
+    manifest[chapter_id] = {"status": "ok", "file": filename, "title": chapter_title_raw, "order": order}
+    save_manifest(output_directory, manifest)
+
+
+def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch, log, progress=None):
+    """Generate narration for a downloaded chapter if it doesn't have any yet -
+    independent of whether the text was just downloaded or already existed from
+    an earlier run, so enabling TTS later still backfills older chapters."""
+    entry = manifest.get(chapter_id)
+    if not entry or entry.get("status") != "ok":
+        return
+    audio_filename = entry.get("audio_file")
+    if audio_filename and os.path.exists(os.path.join(output_directory, audio_filename)):
+        return
+
+    log("  generating audio...", progress)
+    try:
+        import secondary
+        txt_path = os.path.join(output_directory, entry["file"])
+        mp3_path = secondary.convert_text_file_to_audio(txt_path, voice=tts_voice, rate=tts_rate, pitch=tts_pitch)
+        if mp3_path:
+            entry["audio_file"] = os.path.basename(mp3_path)
+            manifest[chapter_id] = entry
+            save_manifest(output_directory, manifest)
+        else:
+            log("  Audio generation failed (see log above).", progress)
+    except Exception as e:
+        log(f"  Audio failed: {e}", progress)
+
+
+def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
+                  enable_tts, log, stopped_early=False, cover_path=None, audio_from_order=None):
+    """Assemble the combined EPUB, or the combined .txt plus (with TTS) the .m4b
+    audiobook. `audio_from_order` leaves chapters before that order out of the audiobook."""
+    meta_entry = manifest.get(META_KEY, {})
+    done_progress = 1.0 if not stopped_early else None
+
+    if output_format == "epub":
+        epub_path = build_combined_epub(
+            output_directory, cache_dir, safe_book_name, book_name, manifest,
+            author=meta_entry.get("author"), description=meta_entry.get("description"), cover_path=cover_path,
+        )
+        if epub_path:
+            log(f"Saved combined EPUB: {epub_path}", done_progress)
+        else:
+            log("No chapters available to build an EPUB.", done_progress)
+        return
+
+    text_path = build_combined_text(output_directory, safe_book_name, book_name, manifest)
+    if text_path:
+        log(f"Saved combined text file: {text_path}", None)
+
+    if not enable_tts:
+        return
+
+    ok_entries = sorted(
+        (
+            (entry["order"], entry.get("audio_file"), entry["title"])
+            for key, entry in manifest.items()
+            if key != META_KEY and entry.get("status") == "ok" and entry.get("audio_file")
+            and (audio_from_order is None or entry["order"] >= audio_from_order)
+        ),
+        key=lambda item: item[0],
+    )
+    chapter_mp3s, chapter_titles = [], []
+    for _, audio_filename, title in ok_entries:
+        audio_path = os.path.join(output_directory, audio_filename)
+        if os.path.exists(audio_path):
+            chapter_mp3s.append(audio_path)
+            chapter_titles.append(title)
+
+    if chapter_mp3s:
+        import secondary
+        audiobook_path = os.path.join(output_directory, f"{safe_book_name}.m4b")
+        log("Assembling combined audiobook...", None)
+        if secondary.build_audiobook(chapter_mp3s, chapter_titles, audiobook_path):
+            log(f"Saved combined audiobook: {audiobook_path}", done_progress)
+        else:
+            log("Failed to assemble combined audiobook.", None)
+
+
 def download_chapters(fiction, output_format="epub", enable_tts=False, status_callback=None,
                        base_output_path=None, stop_event=None,
                        tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None):
@@ -295,23 +473,11 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
         else:
             print(message)
 
-    # Check for FFmpeg if TTS is enabled. Import secondary lazily so plain
-    # scrape-only runs don't require tkinter/edge-tts to be installed.
     if enable_tts and output_format == "text":
-        import secondary
-        if ffmpeg_dir:
-            secondary.set_ffmpeg_dir(ffmpeg_dir)
-        if not secondary.check_ffmpeg_availability():
-            log(
-                "ERROR: FFmpeg (and ffprobe) not found on PATH or in the configured FFmpeg folder. "
-                "Install FFmpeg, add it to your PATH and restart this app/terminal (Windows doesn't apply "
-                "PATH changes to already-running processes), or point directly at its folder via the GUI's "
-                "'FFmpeg folder' field or the --ffmpeg-dir CLI flag."
-            )
+        tts_settings = prepare_tts(log, tts_voice, tts_rate, tts_pitch, ffmpeg_dir)
+        if tts_settings is None:
             return
-        tts_voice = tts_voice or secondary.DEFAULT_VOICE
-        tts_rate = tts_rate or "+0%"
-        tts_pitch = tts_pitch or "+0Hz"
+        tts_voice, tts_rate, tts_pitch = tts_settings
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
@@ -336,14 +502,7 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
     book_name_tag = soup.find("h1", class_="font-white")
     book_name = book_name_tag.text.strip() if book_name_tag else "Unknown_Fiction"
 
-    # Determine output directory
-    safe_book_name = sanitize_filename(book_name)
-    if base_output_path:
-        output_directory = os.path.join(base_output_path, safe_book_name)
-    else:
-        output_directory = safe_book_name
-
-    os.makedirs(output_directory, exist_ok=True)
+    safe_book_name, output_directory = prepare_book_directory(book_name, base_output_path)
 
     manifest = load_manifest(output_directory)
 
@@ -397,25 +556,17 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
         current_progress = (index + 1) / total_chapters
 
         chapter_title_raw = a_tag.get_text().strip()
-        chapter_title = sanitize_filename(chapter_title_raw.replace(" ", "_").replace("/", "-"))
 
         href_value = a_tag.get("href")
         chapter_id = href_value  # stable identity independent of title edits
 
         existing_entry = manifest.get(chapter_id)
-        already_have_content = False
-
-        if existing_entry and existing_entry.get("status") == "ok":
-            check_dir = cache_dir if output_format == "epub" else output_directory
-            check_path = os.path.join(check_dir, existing_entry.get("file", ""))
-            if existing_entry.get("file") and os.path.exists(check_path):
-                already_have_content = True
-            # else: cached/output file went missing - fall through and re-download
-        elif existing_entry and existing_entry.get("status") == "locked_or_empty":
+        if existing_entry and existing_entry.get("status") == "locked_or_empty":
             log(f"Skipping '{chapter_title_raw}' (previously found inaccessible - patron-only/removed?)", current_progress)
             continue
 
-        if already_have_content:
+        # A missing cached/output file falls through and gets re-downloaded
+        if chapter_file_exists(output_directory, cache_dir, output_format, existing_entry):
             log(f"Skipping '{chapter_title_raw}' (Already downloaded)", current_progress)
         else:
             full_chapter_link = base_url + href_value
@@ -448,91 +599,14 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
                 save_manifest(output_directory, manifest)
                 continue
 
-            if output_format == "text":
-                filename = f"{index + 1:04d}_{chapter_title}.txt"
-                file_path = os.path.join(output_directory, filename)
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write(f"{chapter_title_raw}\n\n")
-                    f.write(plain_text)
+            save_chapter(output_directory, cache_dir, output_format, manifest, chapter_id, index,
+                         f"{index + 1:04d}", chapter_title_raw, p_tags, log, current_progress)
 
-                log(f"Saved '{chapter_title_raw}'", current_progress)
-
-                manifest[chapter_id] = {"status": "ok", "file": filename, "title": chapter_title_raw, "order": index}
-                save_manifest(output_directory, manifest)
-
-            else:  # epub - cache the chapter, the full book is assembled after the loop
-                combined_content = "".join(str(p) for p in p_tags)
-                cache_filename = f"{index + 1:04d}_{chapter_title}.html"
-                cache_path = os.path.join(cache_dir, cache_filename)
-                with open(cache_path, "w", encoding="utf-8") as f:
-                    f.write(combined_content)
-
-                manifest[chapter_id] = {"status": "ok", "file": cache_filename, "title": chapter_title_raw, "order": index}
-                save_manifest(output_directory, manifest)
-
-                log(f"Cached '{chapter_title_raw}' for EPUB assembly", current_progress)
-
-        # Generate narration for this chapter if needed - independent of whether the
-        # text file was just downloaded or already existed from an earlier run,
-        # so enabling TTS later still backfills audio for older chapters.
         if output_format == "text" and enable_tts:
-            entry = manifest.get(chapter_id)
-            if entry and entry.get("status") == "ok":
-                audio_filename = entry.get("audio_file")
-                audio_path = os.path.join(output_directory, audio_filename) if audio_filename else None
-                if not audio_filename or not os.path.exists(audio_path):
-                    log("  generating audio...", current_progress)
-                    try:
-                        import secondary
-                        txt_path = os.path.join(output_directory, entry["file"])
-                        mp3_path = secondary.convert_text_file_to_audio(txt_path, voice=tts_voice, rate=tts_rate, pitch=tts_pitch)
-                        if mp3_path:
-                            entry["audio_file"] = os.path.basename(mp3_path)
-                            manifest[chapter_id] = entry
-                            save_manifest(output_directory, manifest)
-                        else:
-                            log("  Audio generation failed (see log above).", current_progress)
-                    except Exception as e:
-                        log(f"  Audio failed: {e}", current_progress)
+            ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch, log, current_progress)
 
-    if output_format == "epub":
-        epub_path = build_combined_epub(
-            output_directory, cache_dir, safe_book_name, book_name, manifest,
-            author=meta_entry.get("author"), description=meta_entry.get("description"), cover_path=cover_path,
-        )
-        if epub_path:
-            log(f"Saved combined EPUB: {epub_path}", 1.0 if not stopped_early else None)
-        else:
-            log("No chapters available to build an EPUB.", 1.0 if not stopped_early else None)
-    else:
-        text_path = build_combined_text(output_directory, safe_book_name, book_name, manifest)
-        if text_path:
-            log(f"Saved combined text file: {text_path}", None)
-
-        if enable_tts:
-            ok_entries = sorted(
-                (
-                    (entry["order"], entry.get("audio_file"), entry["title"])
-                    for key, entry in manifest.items()
-                    if key != META_KEY and entry.get("status") == "ok" and entry.get("audio_file")
-                ),
-                key=lambda item: item[0],
-            )
-            chapter_mp3s, chapter_titles = [], []
-            for _, audio_filename, title in ok_entries:
-                audio_path = os.path.join(output_directory, audio_filename)
-                if os.path.exists(audio_path):
-                    chapter_mp3s.append(audio_path)
-                    chapter_titles.append(title)
-
-            if chapter_mp3s:
-                import secondary
-                audiobook_path = os.path.join(output_directory, f"{safe_book_name}.m4b")
-                log("Assembling combined audiobook...", None)
-                if secondary.build_audiobook(chapter_mp3s, chapter_titles, audiobook_path):
-                    log(f"Saved combined audiobook: {audiobook_path}", 1.0 if not stopped_early else None)
-                else:
-                    log("Failed to assemble combined audiobook.", None)
+    finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
+                  enable_tts, log, stopped_early=stopped_early, cover_path=cover_path)
 
     if not stopped_early:
         log("All chapters processed.", 1.0)
@@ -577,9 +651,9 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Download RoyalRoad fiction(s) as a single EPUB or as numbered text files (with optional TTS narration)."
+        description="Download RoyalRoad fiction(s) and Patreon posts as a single EPUB or as numbered text files (with optional TTS narration)."
     )
-    parser.add_argument("urls", nargs="*", help="One or more RoyalRoad fiction URLs to download.")
+    parser.add_argument("urls", nargs="*", help="One or more RoyalRoad fiction URLs and/or Patreon post/collection URLs to download.")
     parser.add_argument("--format", choices=["epub", "text"], default=OUTPUT_FORMAT,
                          help="Output format (default: %(default)s).")
     parser.add_argument("--output-dir", "-o", default=None, help="Base output directory (default: current directory).")
@@ -596,6 +670,12 @@ if __name__ == "__main__":
     parser.add_argument("--add-to-library", metavar="URL", help="Add a fiction URL to the tracking library and exit.")
     parser.add_argument("--library-file", default=None, help="Path to the library JSON file (default: library.json).")
     parser.add_argument("--check-library", action="store_true", help="Download/update every fiction tracked in the library.")
+    parser.add_argument("--patreon-cookie", default=None,
+                         help="Your Patreon session_id cookie (or full Cookie header), needed for Patreon post/"
+                              "collection URLs. Can also be set via the PATREON_SESSION environment variable; "
+                              "defaults to the cookie saved by the GUI.")
+    parser.add_argument("--book-name", default=None,
+                         help="Put all Patreon posts into one book with this name (default: one book per creator).")
 
     args = parser.parse_args()
 
@@ -618,14 +698,36 @@ if __name__ == "__main__":
     if not urls:
         urls = [input("Enter RoyalRoad URL: ")]
 
-    download_queue(
-        urls,
-        output_format=args.format,
-        enable_tts=args.tts,
-        base_output_path=args.output_dir,
-        tts_voice=args.voice,
-        tts_rate=args.rate,
-        tts_pitch=args.pitch,
-        start_from=args.start_chapter,
-        ffmpeg_dir=args.ffmpeg_dir,
-    )
+    import patreon
+    import patreon_schedule
+
+    patreon_urls = [url for url in urls if patreon.is_patreon_url(url)]
+    royalroad_urls = [url for url in urls if not patreon.is_patreon_url(url)]
+
+    if royalroad_urls:
+        download_queue(
+            royalroad_urls,
+            output_format=args.format,
+            enable_tts=args.tts,
+            base_output_path=args.output_dir,
+            tts_voice=args.voice,
+            tts_rate=args.rate,
+            tts_pitch=args.pitch,
+            start_from=args.start_chapter,
+            ffmpeg_dir=args.ffmpeg_dir,
+        )
+
+    if patreon_urls:
+        patreon.download_patreon(
+            patreon_urls,
+            args.patreon_cookie or os.environ.get("PATREON_SESSION")
+            or patreon_schedule.load_config().get("session_cookie", ""),
+            book_name=args.book_name,
+            output_format=args.format,
+            enable_tts=args.tts,
+            base_output_path=args.output_dir,
+            tts_voice=args.voice,
+            tts_rate=args.rate,
+            tts_pitch=args.pitch,
+            ffmpeg_dir=args.ffmpeg_dir,
+        )

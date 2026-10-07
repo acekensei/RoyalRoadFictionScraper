@@ -4,3 +4,4 @@ ebooklib
 customtkinter
 edge-tts
 Pillow
+curl_cffi

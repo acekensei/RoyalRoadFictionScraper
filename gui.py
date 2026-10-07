@@ -6,6 +6,9 @@ import sys
 import json
 import main
 import library
+import patreon as main_patreon
+import patreon_schedule
+from schedule_gui import PatreonScheduleWindow
 from tkinter import filedialog
 
 try:
@@ -33,7 +36,14 @@ def load_gui_settings():
         return {}
 
 
-def save_gui_settings(settings):
+def save_gui_settings(updates):
+    """Merge `updates` into the saved settings (a None value removes the key)."""
+    settings = load_gui_settings()
+    for key, value in updates.items():
+        if value is None:
+            settings.pop(key, None)
+        else:
+            settings[key] = value
     try:
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2)
@@ -121,24 +131,49 @@ class App(ctk.CTk):
         except Exception as e:
             print(f"Warning: Could not load icon: {e}")
 
-        self.geometry("640x870")
+        self.geometry("640x930")
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(8, weight=1)  # Log area expands
+        self.grid_rowconfigure(9, weight=1)  # Log area expands
 
         # 1. URL(s) Input
         self.url_frame = ctk.CTkFrame(self)
         self.url_frame.grid(row=0, column=0, padx=20, pady=(20, 10), sticky="ew")
         self.url_frame.grid_columnconfigure(0, weight=1)
 
-        self.url_label = ctk.CTkLabel(self.url_frame, text="RoyalRoad URL(s) - one per line for a batch:")
+        self.url_label = ctk.CTkLabel(self.url_frame, text="RoyalRoad fiction and/or Patreon post/collection URL(s) - one per line:")
         self.url_label.grid(row=0, column=0, sticky="w", padx=10, pady=(10, 0))
 
         self.url_textbox = ctk.CTkTextbox(self.url_frame, height=70)
         self.url_textbox.grid(row=1, column=0, sticky="ew", padx=10, pady=10)
 
+        # 1b. Patreon login - only needed for patreon.com URLs
+        self.patreon_frame = ctk.CTkFrame(self)
+        self.patreon_frame.grid(row=1, column=0, padx=20, pady=(0, 10), sticky="ew")
+
+        self.patreon_cookie_label = ctk.CTkLabel(self.patreon_frame, text="Patreon session_id:")
+        self.patreon_cookie_label.pack(side="left", padx=(10, 5))
+        self.patreon_cookie_var = ctk.StringVar(value="")
+        self.patreon_cookie_entry = ctk.CTkEntry(
+            self.patreon_frame, textvariable=self.patreon_cookie_var, show="*", width=150,
+            placeholder_text="only for Patreon URLs",
+        )
+        self.patreon_cookie_entry.pack(side="left", padx=5, pady=10)
+
+        self.book_name_var = ctk.StringVar(value="")
+        self.book_name_entry = ctk.CTkEntry(
+            self.patreon_frame, textvariable=self.book_name_var,
+            placeholder_text="Book name (default: '<Creator> (Patreon)')",
+        )
+        self.book_name_entry.pack(side="left", fill="x", expand=True, padx=5, pady=10)
+
+        self.schedule_button = ctk.CTkButton(
+            self.patreon_frame, text="Schedule...", width=90, command=self.open_patreon_schedule,
+        )
+        self.schedule_button.pack(side="right", padx=(5, 10))
+
         # 2. Output Path
         self.path_frame = ctk.CTkFrame(self)
-        self.path_frame.grid(row=1, column=0, padx=20, pady=0, sticky="ew")
+        self.path_frame.grid(row=2, column=0, padx=20, pady=0, sticky="ew")
 
         self.path_label = ctk.CTkLabel(self.path_frame, text="Output Folder:")
         self.path_label.pack(side="left", padx=10)
@@ -151,7 +186,7 @@ class App(ctk.CTk):
 
         # 3. Format + TTS toggle
         self.options_frame = ctk.CTkFrame(self)
-        self.options_frame.grid(row=2, column=0, padx=20, pady=10, sticky="ew")
+        self.options_frame.grid(row=3, column=0, padx=20, pady=10, sticky="ew")
 
         self.format_var = ctk.StringVar(value="epub")
         self.format_label = ctk.CTkLabel(self.options_frame, text="Format:")
@@ -172,7 +207,7 @@ class App(ctk.CTk):
 
         # 3b. TTS voice/rate/pitch options (shown only when relevant)
         self.tts_options_frame = ctk.CTkFrame(self)
-        self.tts_options_frame.grid(row=3, column=0, padx=20, pady=(0, 10), sticky="ew")
+        self.tts_options_frame.grid(row=4, column=0, padx=20, pady=(0, 10), sticky="ew")
 
         self.voice_label = ctk.CTkLabel(self.tts_options_frame, text="Voice:")
         self.voice_label.pack(side="left", padx=(10, 5))
@@ -194,7 +229,7 @@ class App(ctk.CTk):
 
         # 3c. FFmpeg location override - only needed if ffmpeg/ffprobe aren't on PATH
         self.ffmpeg_frame = ctk.CTkFrame(self)
-        self.ffmpeg_frame.grid(row=4, column=0, padx=20, pady=(0, 10), sticky="ew")
+        self.ffmpeg_frame.grid(row=5, column=0, padx=20, pady=(0, 10), sticky="ew")
 
         self.ffmpeg_label = ctk.CTkLabel(self.ffmpeg_frame, text="FFmpeg folder (only if not on PATH):")
         self.ffmpeg_label.pack(side="left", padx=(10, 5))
@@ -213,7 +248,7 @@ class App(ctk.CTk):
 
         # 5. Chapter range (only meaningful for a single fiction, not a batch)
         self.range_frame = ctk.CTkFrame(self)
-        self.range_frame.grid(row=5, column=0, padx=20, pady=(0, 10), sticky="ew")
+        self.range_frame.grid(row=6, column=0, padx=20, pady=(0, 10), sticky="ew")
 
         self.range_var = ctk.StringVar(value="full")
         self.radio_full = ctk.CTkRadioButton(
@@ -246,7 +281,7 @@ class App(ctk.CTk):
 
         # 6. Library tracking
         self.library_frame = ctk.CTkFrame(self)
-        self.library_frame.grid(row=6, column=0, padx=20, pady=(0, 10), sticky="ew")
+        self.library_frame.grid(row=7, column=0, padx=20, pady=(0, 10), sticky="ew")
         self.library_frame.grid_columnconfigure(0, weight=1)
 
         self.library_path_entry = ctk.CTkEntry(self.library_frame, placeholder_text="library.json")
@@ -267,7 +302,7 @@ class App(ctk.CTk):
 
         # 7. Action Area
         self.action_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.action_frame.grid(row=7, column=0, padx=20, pady=10, sticky="ew")
+        self.action_frame.grid(row=8, column=0, padx=20, pady=10, sticky="ew")
 
         self.action_frame.grid_columnconfigure(0, weight=1)
         self.action_frame.grid_columnconfigure(1, weight=1)
@@ -292,14 +327,23 @@ class App(ctk.CTk):
 
         # 8. Logs
         self.log_textbox = ctk.CTkTextbox(self, state="disabled")
-        self.log_textbox.grid(row=8, column=0, padx=20, pady=(10, 20), sticky="nsew")
+        self.log_textbox.grid(row=9, column=0, padx=20, pady=(10, 20), sticky="nsew")
 
         self.stop_event = threading.Event()
 
         self.toggle_tts_option()
         self.toggle_range_option()
 
-        saved_ffmpeg_dir = load_gui_settings().get("ffmpeg_dir", "")
+        # One saved Patreon cookie, shared with the schedule window and scheduled
+        # runs. Older versions kept it in the GUI settings - move it over.
+        settings = load_gui_settings()
+        if settings.get("patreon_cookie"):
+            patreon_schedule.save_session_cookie(settings["patreon_cookie"])
+            save_gui_settings({"patreon_cookie": None})
+        self.patreon_cookie_var.set(patreon_schedule.load_config().get("session_cookie", ""))
+        self.patreon_cookie_var.trace_add("write", lambda *_args: self._on_cookie_changed())
+
+        saved_ffmpeg_dir = settings.get("ffmpeg_dir", "")
         if saved_ffmpeg_dir:
             self.ffmpeg_dir_var.set(saved_ffmpeg_dir)
             if TTS_AVAILABLE:
@@ -307,6 +351,22 @@ class App(ctk.CTk):
 
         if not TTS_AVAILABLE:
             self.log("Note: edge-tts is not installed, so audio narration is unavailable. Run 'pip install -r requirements.txt' to enable it.")
+
+    def _on_cookie_changed(self):
+        cookie = self.patreon_cookie_var.get().strip()
+        patreon_schedule.save_session_cookie(cookie)
+        window = getattr(self, "_schedule_window", None)
+        if cookie and window and window.winfo_exists() and window.cookie_var.get().strip() != cookie:
+            window.cookie_var.set(cookie)
+
+    def open_patreon_schedule(self):
+        if getattr(self, "_schedule_window", None) and self._schedule_window.winfo_exists():
+            self._schedule_window.focus()
+            return
+        self._schedule_window = PatreonScheduleWindow(
+            self, ChapterPickerDialog, AVAILABLE_VOICES,
+            ffmpeg_dir=self.ffmpeg_dir_var.get().strip(), cookie=self.patreon_cookie_var.get().strip(),
+        )
 
     def browse_folder(self):
         folder = filedialog.askdirectory()
@@ -466,6 +526,11 @@ class App(ctk.CTk):
             self.log("Error: Please enter at least one URL.")
             return
 
+        patreon_cookie = self.patreon_cookie_var.get().strip()
+        if any(main_patreon.is_patreon_url(url) for url in urls) and not patreon_cookie:
+            self.log("Error: Patreon URLs need your Patreon session_id cookie (see the README for how to find it).")
+            return
+
         start_from = None
         if self.range_var.get() == "start":
             start_from = self.get_start_from_value()
@@ -481,7 +546,7 @@ class App(ctk.CTk):
         self.overall_progress_bar.set(0)
         self.stop_event.clear()
 
-        thread = threading.Thread(target=self.run_download, args=(urls, path, start_from))
+        thread = threading.Thread(target=self.run_download, args=(urls, path, start_from, patreon_cookie))
         thread.daemon = True
         thread.start()
 
@@ -490,25 +555,41 @@ class App(ctk.CTk):
         self.stop_event.set()
         self.stop_button.configure(state="disabled")
 
-    def run_download(self, urls, path, start_from=None):
+    def run_download(self, urls, path, start_from=None, patreon_cookie=""):
         try:
-            self.update_status_from_thread(f"Starting download for {len(urls)} fiction(s)...", None, len(urls))
+            self.update_status_from_thread(f"Starting download for {len(urls)} URL(s)...", None, len(urls))
 
             tts_on = self.tts_var.get() and self.format_var.get() == "text" and TTS_AVAILABLE
+            patreon_urls = [url for url in urls if main_patreon.is_patreon_url(url)]
+            royalroad_urls = [url for url in urls if not main_patreon.is_patreon_url(url)]
 
-            main.download_queue(
-                urls,
+            common = dict(
                 output_format=self.format_var.get(),
                 enable_tts=tts_on,
-                status_callback=lambda msg, progress=None, total=len(urls): self.update_status_from_thread(msg, progress, total),
                 base_output_path=path,
                 stop_event=self.stop_event,
                 tts_voice=self.voice_var.get() if tts_on else None,
                 tts_rate=self.rate_var.get() if tts_on else None,
                 tts_pitch=self.pitch_var.get() if tts_on else None,
-                start_from=start_from,
                 ffmpeg_dir=self.ffmpeg_dir_var.get().strip() or None if tts_on else None,
             )
+
+            if royalroad_urls:
+                main.download_queue(
+                    royalroad_urls,
+                    status_callback=lambda msg, progress=None, total=len(royalroad_urls): self.update_status_from_thread(msg, progress, total),
+                    start_from=start_from,
+                    **common,
+                )
+
+            if patreon_urls and not self.stop_event.is_set():
+                main_patreon.download_patreon(
+                    patreon_urls,
+                    patreon_cookie,
+                    book_name=self.book_name_var.get().strip() or None,
+                    status_callback=lambda msg, progress=None: self.update_status_from_thread(msg, progress, 1),
+                    **common,
+                )
 
             self.update_status_from_thread("DONE: Process completed (or stopped).", 1.0, len(urls))
         except Exception as e:
@@ -540,5 +621,11 @@ class App(ctk.CTk):
 
 
 if __name__ == "__main__":
+    # Scheduled Patreon checks launch the packaged .exe with --run-book <id>
+    if "--run-book" in sys.argv or "--run-all" in sys.argv:
+        import patreon_schedule
+        patreon_schedule.cli(sys.argv[1:])
+        sys.exit(0)
+
     app = App()
     app.mainloop()

@@ -29,6 +29,14 @@ CHARACTER_LIMIT = 5000
 CONCURRENT_LIMIT = 5  # Number of parallel downloads
 
 
+def _run_hidden(*args, **kwargs):
+    """subprocess.run without flashing a console window for each ffmpeg/ffprobe
+    call when running windowless (the packaged .exe, or pythonw for scheduled runs)."""
+    if os.name == "nt":
+        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+    return subprocess.run(*args, **kwargs)
+
+
 # Common Windows install locations for FFmpeg that installers/package managers
 # sometimes forget (or fail) to add to PATH.
 _COMMON_FFMPEG_DIRS = [
@@ -94,7 +102,7 @@ def check_ffmpeg_availability():
         return False
     for exe in (ffmpeg_path, ffprobe_path):
         try:
-            subprocess.run([exe, "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _run_hidden([exe, "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             return False
     return True
@@ -189,7 +197,7 @@ def concatenate_audio(files, output_file):
         ]
 
         # Suppress output unless error
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        _run_hidden(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         print(f"Successfully created {output_file}")
         return True
@@ -208,7 +216,7 @@ def concatenate_audio(files, output_file):
 
 def _probe_duration_ms(file_path):
     """Return the duration of a media file in milliseconds using ffprobe."""
-    result = subprocess.run(
+    result = _run_hidden(
         [
             get_ffprobe_path(), "-v", "error",
             "-show_entries", "format=duration",
@@ -264,7 +272,7 @@ def build_audiobook(chapter_files, chapter_titles, output_path):
             "-c:a", "aac", "-b:a", "128k",
             output_path, "-y",
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        _run_hidden(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         print(f"Successfully created audiobook {output_path}")
         return True
     except subprocess.CalledProcessError as e:

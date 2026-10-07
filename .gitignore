@@ -24,3 +24,10 @@ icon.ico
 
 # Local GUI settings (e.g. saved FFmpeg folder), machine-specific
 .gui_settings.json
+
+# Patreon schedule: config holds your Patreon session cookie
+patreon_schedule.json
+patreon_schedule.json.tmp
+patreon_schedule.log*
+.task_*.xml
+Patreon Downloads/

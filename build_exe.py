@@ -55,6 +55,7 @@ def main():
         "--windowed",
         "--noconfirm",
         "--collect-data", "customtkinter",
+        "--collect-all", "curl_cffi",  # native libcurl-impersonate used for Patreon
     ]
     if os.path.exists(ICON_PNG):
         args += ["--add-data", f"{ICON_PNG}{os.pathsep}."]
