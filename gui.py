@@ -8,6 +8,7 @@ import main
 import library
 import patreon as main_patreon
 import patreon_schedule
+import notifier
 from schedule_gui import PatreonScheduleWindow
 from tkinter import filedialog
 
@@ -19,8 +20,7 @@ except ImportError:
     AVAILABLE_VOICES = ["en-US-ChristopherNeural"]
     TTS_AVAILABLE = False
 
-# Set theme
-ctk.set_appearance_mode("dark")
+# Theme (appearance mode is applied from the saved settings when the window opens)
 ctk.set_default_color_theme("blue")
 
 QUEUE_PREFIX_RE = re.compile(r"^\[(\d+)/(\d+)\]\s*")
@@ -176,14 +176,57 @@ class ChapterPickerDialog(ctk.CTkToplevel):
 
 
 class App(ctk.CTk):
+    FORMAT_LABELS = {"epub": "EPUB", "text": "Text (+ audio)"}
+    RANGE_LABELS = {"full": "All chapters", "start": "Start from chapter"}
+    APPEARANCE_LABELS = {"dark": "Dark", "light": "Light", "system": "System"}
+    MAX_LOG_LINES = 5000
+
     def __init__(self):
+        settings = load_gui_settings()
+        ctk.set_appearance_mode(settings.get("appearance", "dark"))
         super().__init__()
 
         self.title("RoyalRoad Scraper")
+        self._load_icon()
 
-        # Try to load icon. The bundled icon.png is actually stored as JPEG data
-        # (mislabeled extension), which tkinter's built-in PhotoImage can't read,
-        # so Pillow is used when available with a plain-Tk fallback otherwise.
+        self.geometry(settings.get("geometry") or "1120x720")
+        self.minsize(900, 600)
+        self.grid_columnconfigure(0, weight=5, uniform="cols")
+        self.grid_columnconfigure(1, weight=6, uniform="cols")
+        self.grid_rowconfigure(1, weight=1)
+
+        self.title_font = ctk.CTkFont(size=22, weight="bold")
+        self.section_font = ctk.CTkFont(size=14, weight="bold")
+        self.status_font = ctk.CTkFont(size=18, weight="bold")
+        self.hint_font = ctk.CTkFont(size=12)
+        self.muted = ("gray40", "gray65")
+
+        self.stop_event = threading.Event()
+        self._fetched_chapters = []
+        self._fetched_chapters_url = None
+        self.notifier = notifier.Notifier(settings.get("notifications"), hwnd_getter=self._hwnd)
+
+        self._build_header(settings)
+        self._build_settings_panel(settings)
+        self._build_activity_panel()
+
+        self.toggle_tts_option()
+        self.toggle_range_option()
+        self._init_patreon_cookie(settings)
+        self._init_ffmpeg(settings)
+        self._reset_status()
+
+        if not TTS_AVAILABLE:
+            self.log("Note: edge-tts is not installed, so audio narration is unavailable. "
+                     "Run 'pip install -r requirements.txt' to enable it.")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------- layout ----------
+
+    def _load_icon(self):
+        # The bundled icon.png is actually stored as JPEG data (mislabeled
+        # extension), which tkinter's PhotoImage can't read, so Pillow is used
+        # when available with a plain-Tk fallback otherwise.
         try:
             icon_path = resource_path("icon.png")
             if os.path.exists(icon_path):
@@ -197,226 +240,349 @@ class App(ctk.CTk):
         except Exception as e:
             print(f"Warning: Could not load icon: {e}")
 
-        self.geometry("640x930")
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(9, weight=1)  # Log area expands
+    def _build_header(self, settings):
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=24, pady=(18, 6))
+        header.grid_columnconfigure(0, weight=1)
 
-        # 1. URL(s) Input
-        self.url_frame = ctk.CTkFrame(self)
-        self.url_frame.grid(row=0, column=0, padx=20, pady=(20, 10), sticky="ew")
-        self.url_frame.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(header, text="RoyalRoad Scraper", font=self.title_font).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(header, text="Download fictions as EPUB, text or narrated audiobooks",
+                     font=self.hint_font, text_color=self.muted).grid(row=1, column=0, sticky="w")
 
-        self.url_label = ctk.CTkLabel(self.url_frame, text="RoyalRoad fiction and/or Patreon post/collection URL(s) - one per line:")
-        self.url_label.grid(row=0, column=0, sticky="w", padx=10, pady=(10, 0))
+        self.appearance_var = ctk.StringVar(value=self.APPEARANCE_LABELS.get(settings.get("appearance", "dark"), "Dark"))
+        ctk.CTkSegmentedButton(
+            header, values=list(self.APPEARANCE_LABELS.values()), variable=self.appearance_var,
+            command=self._on_appearance_changed,
+        ).grid(row=0, column=1, rowspan=2, sticky="e")
 
-        self.url_textbox = ctk.CTkTextbox(self.url_frame, height=70)
-        self.url_textbox.grid(row=1, column=0, sticky="ew", padx=10, pady=10)
+    def _field_label(self, parent, text, row, column=0, pady=(12, 4)):
+        label = ctk.CTkLabel(parent, text=text, font=self.section_font, anchor="w")
+        label.grid(row=row, column=column, columnspan=3, sticky="w", padx=4, pady=pady)
+        return label
 
-        # 1b. Patreon login - only needed for patreon.com URLs
-        self.patreon_frame = ctk.CTkFrame(self)
-        self.patreon_frame.grid(row=1, column=0, padx=20, pady=(0, 10), sticky="ew")
+    def _hint(self, parent, text, row, column=0, columnspan=3):
+        label = ctk.CTkLabel(parent, text=text, font=self.hint_font, text_color=self.muted,
+                             anchor="w", justify="left", wraplength=440)
+        label.grid(row=row, column=column, columnspan=columnspan, sticky="w", padx=4, pady=(0, 2))
+        return label
 
-        self.patreon_cookie_label = ctk.CTkLabel(self.patreon_frame, text="Patreon session_id:")
-        self.patreon_cookie_label.pack(side="left", padx=(10, 5))
-        self.patreon_cookie_var = ctk.StringVar(value="")
-        self.patreon_cookie_entry = ctk.CTkEntry(
-            self.patreon_frame, textvariable=self.patreon_cookie_var, show="*", width=150,
-            placeholder_text="only for Patreon URLs",
-        )
-        self.patreon_cookie_entry.pack(side="left", padx=5, pady=10)
+    def _build_settings_panel(self, settings):
+        self.tabs = ctk.CTkTabview(self, corner_radius=12)
+        self.tabs.grid(row=1, column=0, sticky="nsew", padx=(24, 10), pady=(4, 24))
+        pages = {}
+        for name in ("Download", "Audio", "Library", "Patreon", "Notifications"):
+            # Scrollable, so nothing gets cut off on small or high-DPI screens. Uses the
+            # tab view's own (light, dark) color rather than "transparent": children of a
+            # transparent scrollable frame keep their creation-time background when the
+            # light/dark mode is switched at runtime.
+            page = ctk.CTkScrollableFrame(self.tabs.add(name), fg_color=self.tabs.cget("fg_color"))
+            page.pack(fill="both", expand=True)
+            page.grid_columnconfigure(0, weight=1)
+            pages[name] = page
+        self._build_download_tab(pages["Download"], settings)
+        self._build_audio_tab(pages["Audio"], settings)
+        self._build_library_tab(pages["Library"], settings)
+        self._build_patreon_tab(pages["Patreon"])
+        self._build_notifications_tab(pages["Notifications"])
 
-        self.book_name_var = ctk.StringVar(value="")
-        self.book_name_entry = ctk.CTkEntry(
-            self.patreon_frame, textvariable=self.book_name_var,
-            placeholder_text="Book name (default: '<Creator> (Patreon)')",
-        )
-        self.book_name_entry.pack(side="left", fill="x", expand=True, padx=5, pady=10)
+    def _build_download_tab(self, tab, settings):
+        self._field_label(tab, "Fictions to download", 0, pady=(6, 4))
+        self.url_textbox = ctk.CTkTextbox(tab, height=110, wrap="none", border_width=1)
+        self.url_textbox.grid(row=1, column=0, columnspan=3, sticky="ew", padx=4)
+        self._hint(tab, "One link per line: RoyalRoad fiction pages, or Patreon posts/collections.", 2)
 
-        self.schedule_button = ctk.CTkButton(
-            self.patreon_frame, text="Schedule...", width=90, command=self.open_patreon_schedule,
-        )
-        self.schedule_button.pack(side="right", padx=(5, 10))
+        self._field_label(tab, "Save to", 3)
+        path_row = ctk.CTkFrame(tab, fg_color="transparent")
+        path_row.grid(row=4, column=0, columnspan=3, sticky="ew", padx=4)
+        path_row.grid_columnconfigure(0, weight=1)
+        self.path_entry = ctk.CTkEntry(path_row, placeholder_text="Folder where each book gets its own subfolder")
+        self.path_entry.grid(row=0, column=0, sticky="ew")
+        if settings.get("output_dir"):
+            self.path_entry.insert(0, settings["output_dir"])
+        self.path_entry.bind("<FocusOut>", lambda _e: self._save_settings())
+        ctk.CTkButton(path_row, text="Browse", width=80, command=self.browse_folder).grid(row=0, column=1, padx=(8, 0))
+        self._hint(tab, "Each fiction is saved in its own folder inside this one. "
+                        "Leave empty to use the app's folder.", 5)
 
-        # 2. Output Path
-        self.path_frame = ctk.CTkFrame(self)
-        self.path_frame.grid(row=2, column=0, padx=20, pady=0, sticky="ew")
+        self._field_label(tab, "Format", 6)
+        self.format_var = ctk.StringVar(value=settings.get("format", "epub"))
+        self.format_seg_var = ctk.StringVar(value=self.FORMAT_LABELS[self.format_var.get()])
+        ctk.CTkSegmentedButton(
+            tab, values=list(self.FORMAT_LABELS.values()), variable=self.format_seg_var,
+            command=lambda label: self._set_from_label(self.format_var, self.FORMAT_LABELS, label, self.toggle_tts_option),
+        ).grid(row=7, column=0, columnspan=3, sticky="w", padx=4)
+        self._hint(tab, "EPUB makes one e-book file. Text saves each chapter as a .txt and can narrate "
+                        "them into an audiobook (see the Audio tab).", 8)
 
-        self.path_label = ctk.CTkLabel(self.path_frame, text="Output Folder:")
-        self.path_label.pack(side="left", padx=10)
-
-        self.path_entry = ctk.CTkEntry(self.path_frame, placeholder_text="Default: ./Fiction Name")
-        self.path_entry.pack(side="left", fill="x", expand=True, padx=10, pady=10)
-
-        self.browse_button = ctk.CTkButton(self.path_frame, text="Browse", width=60, command=self.browse_folder)
-        self.browse_button.pack(side="right", padx=10)
-
-        # 3. Format + TTS toggle
-        self.options_frame = ctk.CTkFrame(self)
-        self.options_frame.grid(row=3, column=0, padx=20, pady=10, sticky="ew")
-
-        self.format_var = ctk.StringVar(value="epub")
-        self.format_label = ctk.CTkLabel(self.options_frame, text="Format:")
-        self.format_label.pack(side="left", padx=10)
-
-        self.radio_epub = ctk.CTkRadioButton(self.options_frame, text="EPUB", variable=self.format_var, value="epub", command=self.toggle_tts_option)
-        self.radio_epub.pack(side="left", padx=10)
-
-        self.radio_text = ctk.CTkRadioButton(self.options_frame, text="Text", variable=self.format_var, value="text", command=self.toggle_tts_option)
-        self.radio_text.pack(side="left", padx=10)
-
-        self.tts_var = ctk.BooleanVar(value=False)
-        self.tts_switch = ctk.CTkSwitch(
-            self.options_frame, text="Generate Audio (TTS)", variable=self.tts_var,
-            state="disabled", command=self.toggle_tts_option,
-        )
-        self.tts_switch.pack(side="right", padx=20)
-
-        # 3b. TTS voice/rate/pitch options (shown only when relevant)
-        self.tts_options_frame = ctk.CTkFrame(self)
-        self.tts_options_frame.grid(row=4, column=0, padx=20, pady=(0, 10), sticky="ew")
-
-        self.voice_label = ctk.CTkLabel(self.tts_options_frame, text="Voice:")
-        self.voice_label.pack(side="left", padx=(10, 5))
-        self.voice_var = ctk.StringVar(value=AVAILABLE_VOICES[0])
-        self.voice_combo = ctk.CTkComboBox(self.tts_options_frame, values=AVAILABLE_VOICES, variable=self.voice_var, width=180, state="readonly")
-        self.voice_combo.pack(side="left", padx=5)
-
-        self.rate_label = ctk.CTkLabel(self.tts_options_frame, text="Rate:")
-        self.rate_label.pack(side="left", padx=(15, 5))
-        self.rate_var = ctk.StringVar(value="+0%")
-        self.rate_entry = ctk.CTkEntry(self.tts_options_frame, textvariable=self.rate_var, width=70)
-        self.rate_entry.pack(side="left", padx=5)
-
-        self.pitch_label = ctk.CTkLabel(self.tts_options_frame, text="Pitch:")
-        self.pitch_label.pack(side="left", padx=(15, 5))
-        self.pitch_var = ctk.StringVar(value="+0Hz")
-        self.pitch_entry = ctk.CTkEntry(self.tts_options_frame, textvariable=self.pitch_var, width=70)
-        self.pitch_entry.pack(side="left", padx=5)
-
-        # 3c. FFmpeg location override - only needed if ffmpeg/ffprobe aren't on PATH
-        self.ffmpeg_frame = ctk.CTkFrame(self)
-        self.ffmpeg_frame.grid(row=5, column=0, padx=20, pady=(0, 10), sticky="ew")
-
-        self.ffmpeg_label = ctk.CTkLabel(self.ffmpeg_frame, text="FFmpeg folder (only if not on PATH):")
-        self.ffmpeg_label.pack(side="left", padx=(10, 5))
-
-        self.ffmpeg_dir_var = ctk.StringVar(value="")
-        self.ffmpeg_dir_entry = ctk.CTkEntry(
-            self.ffmpeg_frame, textvariable=self.ffmpeg_dir_var, placeholder_text=r"e.g. C:\ffmpeg\bin",
-        )
-        self.ffmpeg_dir_entry.pack(side="left", fill="x", expand=True, padx=5, pady=10)
-        self.ffmpeg_dir_entry.bind("<FocusOut>", lambda e: self.apply_ffmpeg_dir())
-
-        self.ffmpeg_browse_button = ctk.CTkButton(
-            self.ffmpeg_frame, text="Browse", width=70, command=self.browse_ffmpeg_dir,
-        )
-        self.ffmpeg_browse_button.pack(side="right", padx=10)
-
-        # 5. Chapter range (only meaningful for a single fiction, not a batch)
-        self.range_frame = ctk.CTkFrame(self)
-        self.range_frame.grid(row=6, column=0, padx=20, pady=(0, 10), sticky="ew")
-
+        self._field_label(tab, "Chapters", 9)
         self.range_var = ctk.StringVar(value="full")
-        self.radio_full = ctk.CTkRadioButton(
-            self.range_frame, text="Full download", variable=self.range_var, value="full",
-            command=self.toggle_range_option,
-        )
-        self.radio_full.pack(side="left", padx=10)
+        self.range_seg_var = ctk.StringVar(value=self.RANGE_LABELS["full"])
+        ctk.CTkSegmentedButton(
+            tab, values=list(self.RANGE_LABELS.values()), variable=self.range_seg_var,
+            command=lambda label: self._set_from_label(self.range_var, self.RANGE_LABELS, label, self.toggle_range_option),
+        ).grid(row=10, column=0, columnspan=3, sticky="w", padx=4)
 
-        self.radio_start = ctk.CTkRadioButton(
-            self.range_frame, text="Start from:", variable=self.range_var, value="start",
-            command=self.toggle_range_option,
-        )
-        self.radio_start.pack(side="left", padx=10)
-
+        range_row = ctk.CTkFrame(tab, fg_color="transparent")
+        range_row.grid(row=11, column=0, columnspan=3, sticky="ew", padx=4, pady=(8, 0))
+        range_row.grid_columnconfigure(0, weight=1)
         self.chapter_var = ctk.StringVar(value="")
-        self.chapter_entry = ctk.CTkEntry(
-            self.range_frame, placeholder_text="Chapter # or chapter URL", textvariable=self.chapter_var,
-            state="disabled",
-        )
-        self.chapter_entry.pack(side="left", fill="x", expand=True, padx=10, pady=10)
+        self.chapter_entry = ctk.CTkEntry(range_row, placeholder_text="Chapter number or chapter link",
+                                          textvariable=self.chapter_var, state="disabled")
+        self.chapter_entry.grid(row=0, column=0, sticky="ew")
+        self.fetch_chapters_button = ctk.CTkButton(range_row, text="Pick chapter...", width=120,
+                                                   command=self.fetch_chapters_for_dropdown)
+        self.fetch_chapters_button.grid(row=0, column=1, padx=(8, 0))
+        self._hint(tab, "Already-downloaded chapters are always skipped, so a full download "
+                        "of a book you have only fetches what's new.", 12)
 
-        self.fetch_chapters_button = ctk.CTkButton(
-            self.range_frame, text="Fetch Chapters", width=110,
-            command=self.fetch_chapters_for_dropdown,
-        )
-        self.fetch_chapters_button.pack(side="right", padx=10)
+    def _build_audio_tab(self, tab, settings):
+        tab.grid_columnconfigure(1, weight=1)
+        self.tts_var = ctk.BooleanVar(value=bool(settings.get("tts")))
+        self.tts_switch = ctk.CTkSwitch(tab, text="Narrate chapters into audio", variable=self.tts_var,
+                                        command=self.toggle_tts_option, font=self.section_font)
+        self.tts_switch.grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(10, 2))
+        self.tts_hint = self._hint(tab, "", 1)
 
-        self._fetched_chapters = []
-        self._fetched_chapters_url = None
+        self._field_label(tab, "Voice", 2)
+        saved_voice = settings.get("voice")
+        self.voice_var = ctk.StringVar(value=saved_voice if saved_voice in AVAILABLE_VOICES else AVAILABLE_VOICES[0])
+        self.voice_combo = ctk.CTkComboBox(tab, values=AVAILABLE_VOICES, variable=self.voice_var, state="readonly",
+                                           command=lambda _v: self._save_settings())
+        self.voice_combo.grid(row=3, column=0, columnspan=3, sticky="ew", padx=4)
 
-        # 6. Library tracking
-        self.library_frame = ctk.CTkFrame(self)
-        self.library_frame.grid(row=7, column=0, padx=20, pady=(0, 10), sticky="ew")
-        self.library_frame.grid_columnconfigure(0, weight=1)
+        speed_row = ctk.CTkFrame(tab, fg_color="transparent")
+        speed_row.grid(row=4, column=0, columnspan=3, sticky="ew", padx=4, pady=(12, 0))
+        ctk.CTkLabel(speed_row, text="Speed", font=self.section_font).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(speed_row, text="Pitch", font=self.section_font).grid(row=0, column=1, sticky="w", padx=(16, 0))
+        self.rate_var = ctk.StringVar(value=settings.get("rate", "+0%"))
+        self.rate_entry = ctk.CTkEntry(speed_row, textvariable=self.rate_var, width=110)
+        self.rate_entry.grid(row=1, column=0, sticky="w")
+        self.pitch_var = ctk.StringVar(value=settings.get("pitch", "+0Hz"))
+        self.pitch_entry = ctk.CTkEntry(speed_row, textvariable=self.pitch_var, width=110)
+        self.pitch_entry.grid(row=1, column=1, sticky="w", padx=(16, 0))
+        for entry in (self.rate_entry, self.pitch_entry):
+            entry.bind("<FocusOut>", lambda _e: self._save_settings())
+        self._hint(tab, "Speed like +10% or -15%; pitch like +5Hz or -10Hz.", 5)
 
-        self.library_path_entry = ctk.CTkEntry(self.library_frame, placeholder_text="library.json")
-        self.library_path_entry.insert(0, DEFAULT_LIBRARY_PATH)
-        self.library_path_entry.grid(row=0, column=0, sticky="ew", padx=(10, 5), pady=10)
+        self._field_label(tab, "FFmpeg folder", 6)
+        ffmpeg_row = ctk.CTkFrame(tab, fg_color="transparent")
+        ffmpeg_row.grid(row=7, column=0, columnspan=3, sticky="ew", padx=4)
+        ffmpeg_row.grid_columnconfigure(0, weight=1)
+        self.ffmpeg_dir_var = ctk.StringVar(value="")
+        self.ffmpeg_dir_entry = ctk.CTkEntry(ffmpeg_row, textvariable=self.ffmpeg_dir_var,
+                                             placeholder_text="Found automatically when installed")
+        self.ffmpeg_dir_entry.grid(row=0, column=0, sticky="ew")
+        self.ffmpeg_dir_entry.bind("<FocusOut>", lambda _e: self.apply_ffmpeg_dir())
+        ctk.CTkButton(ffmpeg_row, text="Browse", width=80, command=self.browse_ffmpeg_dir).grid(row=0, column=1, padx=(8, 0))
+        self.ffmpeg_status = self._hint(tab, "", 8)
 
-        self.library_browse_button = ctk.CTkButton(self.library_frame, text="...", width=30, command=self.browse_library_file)
-        self.library_browse_button.grid(row=0, column=1, padx=5, pady=10)
+    def _build_library_tab(self, tab, settings):
+        self._hint(tab, "Keep a list of fictions you follow, then grab every new chapter in one click.", 0)
+        self._field_label(tab, "Library file", 1)
+        lib_row = ctk.CTkFrame(tab, fg_color="transparent")
+        lib_row.grid(row=2, column=0, columnspan=3, sticky="ew", padx=4)
+        lib_row.grid_columnconfigure(0, weight=1)
+        self.library_path_entry = ctk.CTkEntry(lib_row, placeholder_text="library.json")
+        self.library_path_entry.insert(0, settings.get("library_path") or DEFAULT_LIBRARY_PATH)
+        self.library_path_entry.grid(row=0, column=0, sticky="ew")
+        self.library_path_entry.bind("<FocusOut>", lambda _e: self._save_settings())
+        ctk.CTkButton(lib_row, text="Browse", width=80, command=self.browse_library_file).grid(row=0, column=1, padx=(8, 0))
 
-        self.add_library_button = ctk.CTkButton(self.library_frame, text="Add URL(s) to Library", command=self.add_urls_to_library)
-        self.add_library_button.grid(row=0, column=2, padx=5, pady=10)
+        self.check_library_button = ctk.CTkButton(tab, text="Check library for new chapters", height=38,
+                                                  command=self.check_library_for_updates)
+        self.check_library_button.grid(row=3, column=0, columnspan=3, sticky="ew", padx=4, pady=(16, 8))
 
-        self.load_library_button = ctk.CTkButton(self.library_frame, text="Load Library", command=self.load_library_into_queue)
-        self.load_library_button.grid(row=0, column=3, padx=5, pady=10)
-
-        self.check_library_button = ctk.CTkButton(self.library_frame, text="Check Library for Updates", command=self.check_library_for_updates)
-        self.check_library_button.grid(row=0, column=4, padx=(5, 10), pady=10)
+        buttons = ctk.CTkFrame(tab, fg_color="transparent")
+        buttons.grid(row=4, column=0, columnspan=3, sticky="ew", padx=4)
+        buttons.grid_columnconfigure((0, 1), weight=1)
+        self.add_library_button = ctk.CTkButton(buttons, text="Add queued links to library", fg_color="transparent",
+                                                border_width=1, text_color=("gray10", "gray90"),
+                                                command=self.add_urls_to_library)
+        self.add_library_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.load_library_button = ctk.CTkButton(buttons, text="Load library into queue", fg_color="transparent",
+                                                 border_width=1, text_color=("gray10", "gray90"),
+                                                 command=self.load_library_into_queue)
+        self.load_library_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
         self.retry_locked_var = ctk.BooleanVar(value=False)
-        self.retry_locked_check = ctk.CTkCheckBox(
-            self.library_frame, variable=self.retry_locked_var,
-            text=f"Re-check skipped (patron-only/removed) chapters now "
-                 f"(otherwise automatic after {main.LOCKED_RECHECK_DAYS} days)",
-        )
-        self.retry_locked_check.grid(row=1, column=0, columnspan=5, sticky="w", padx=10, pady=(0, 10))
+        self.retry_locked_check = ctk.CTkCheckBox(tab, variable=self.retry_locked_var,
+                                                  text="Re-check skipped (patron-only/removed) chapters now")
+        self.retry_locked_check.grid(row=5, column=0, columnspan=3, sticky="w", padx=4, pady=(18, 2))
+        self._hint(tab, f"Otherwise they're re-checked automatically after {main.LOCKED_RECHECK_DAYS} days.", 6)
 
-        # 7. Action Area
-        self.action_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.action_frame.grid(row=8, column=0, padx=20, pady=10, sticky="ew")
+    def _build_patreon_tab(self, tab):
+        self._hint(tab, "Only needed for patreon.com links. Uses your own login, so you can only "
+                        "download posts your account can already see.", 0)
+        self._field_label(tab, "Patreon session_id cookie", 1)
+        self.patreon_cookie_var = ctk.StringVar(value="")
+        self.patreon_cookie_entry = ctk.CTkEntry(tab, textvariable=self.patreon_cookie_var, show="•",
+                                                 placeholder_text="Paste your session_id (see the README)")
+        self.patreon_cookie_entry.grid(row=2, column=0, columnspan=3, sticky="ew", padx=4)
 
-        self.action_frame.grid_columnconfigure(0, weight=1)
-        self.action_frame.grid_columnconfigure(1, weight=1)
+        self._field_label(tab, "Book name", 3)
+        self.book_name_var = ctk.StringVar(value="")
+        self.book_name_entry = ctk.CTkEntry(tab, textvariable=self.book_name_var,
+                                            placeholder_text="Default: '<Creator> (Patreon)'")
+        self.book_name_entry.grid(row=4, column=0, columnspan=3, sticky="ew", padx=4)
 
-        self.start_button = ctk.CTkButton(self.action_frame, text="Start Download", command=self.start_download_thread)
-        self.start_button.grid(row=0, column=0, padx=5, sticky="ew")
+        self.schedule_button = ctk.CTkButton(tab, text="Scheduled Patreon checks...", height=36,
+                                             command=self.open_patreon_schedule)
+        self.schedule_button.grid(row=5, column=0, columnspan=3, sticky="w", padx=4, pady=(18, 0))
 
-        self.stop_button = ctk.CTkButton(self.action_frame, text="Stop", fg_color="red", hover_color="darkred", state="disabled", command=self.stop_download)
-        self.stop_button.grid(row=0, column=1, padx=5, sticky="ew")
+    def _build_notifications_tab(self, tab):
+        self.notify_vars = {}
 
-        self.overall_progress_label = ctk.CTkLabel(self.action_frame, text="Overall queue progress:", anchor="w")
-        self.overall_progress_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        self.overall_progress_bar = ctk.CTkProgressBar(self.action_frame)
-        self.overall_progress_bar.grid(row=2, column=0, columnspan=2, pady=(0, 10), sticky="ew")
+        def group(title, row, items):
+            self._field_label(tab, title, row)
+            for offset, (key, text) in enumerate(items, start=1):
+                var = ctk.BooleanVar(value=self.notifier.settings.get(key, False))
+                var.trace_add("write", lambda *_a: self._on_notify_setting_changed())
+                self.notify_vars[key] = var
+                ctk.CTkCheckBox(tab, text=text, variable=var).grid(row=row + offset, column=0, columnspan=3,
+                                                                    sticky="w", padx=4, pady=3)
+            return row + len(items) + 1
+
+        row = group("Play a sound when", 0, [
+            ("sound_chapter", "a chapter finishes"),
+            ("sound_failure", "a chapter, audio or book fails"),
+            ("sound_book", "a whole book finishes"),
+        ])
+        row = group("Show a desktop notification when", row, [
+            ("toast_chapter", "a chapter finishes (lots of notifications!)"),
+            ("toast_failure", "something fails"),
+            ("toast_book", "a book or the whole queue finishes"),
+        ])
+        self._hint(tab, "Failures arriving close together are combined into one notification. "
+                        "Clicking a 'book finished' notification opens its folder.", row)
+        ctk.CTkButton(tab, text="Test sounds and notification", width=220,
+                      command=self.notifier.test).grid(row=row + 1, column=0, sticky="w", padx=4, pady=(14, 0))
+
+    def _build_activity_panel(self):
+        panel = ctk.CTkFrame(self, corner_radius=12)
+        panel.grid(row=1, column=1, sticky="nsew", padx=(10, 24), pady=(4, 24))
+        panel.grid_columnconfigure(0, weight=1)
+        panel.grid_rowconfigure(6, weight=1)
+
+        self.status_title = ctk.CTkLabel(panel, text="Ready", font=self.status_font, anchor="w")
+        self.status_title.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 0))
+        self.status_detail = ctk.CTkLabel(panel, text="", font=self.hint_font, text_color=self.muted, anchor="w")
+        self.status_detail.grid(row=1, column=0, sticky="ew", padx=18)
+
+        bars = ctk.CTkFrame(panel, fg_color="transparent")
+        bars.grid(row=2, column=0, sticky="ew", padx=18, pady=(10, 0))
+        bars.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(bars, text="Book", font=self.hint_font, width=50, anchor="w").grid(row=0, column=0, sticky="w")
+        self.progress_bar = ctk.CTkProgressBar(bars, height=10)
+        self.progress_bar.grid(row=0, column=1, sticky="ew", pady=4)
+        ctk.CTkLabel(bars, text="Queue", font=self.hint_font, width=50, anchor="w").grid(row=1, column=0, sticky="w")
+        self.overall_progress_bar = ctk.CTkProgressBar(bars, height=10)
+        self.overall_progress_bar.grid(row=1, column=1, sticky="ew", pady=4)
+        self.progress_bar.set(0)
         self.overall_progress_bar.set(0)
 
-        self.progress_label = ctk.CTkLabel(self.action_frame, text="Current fiction progress:", anchor="w")
-        self.progress_label.grid(row=3, column=0, columnspan=2, sticky="ew")
-        self.progress_bar = ctk.CTkProgressBar(self.action_frame)
-        self.progress_bar.grid(row=4, column=0, columnspan=2, pady=(0, 10), sticky="ew")
-        self.progress_bar.set(0)
+        counters = ctk.CTkFrame(panel, fg_color="transparent")
+        counters.grid(row=3, column=0, sticky="ew", padx=18, pady=(4, 0))
+        self.counters_label = ctk.CTkLabel(counters, text="", font=self.hint_font, anchor="w")
+        self.counters_label.grid(row=0, column=0, sticky="w")
+        self.problems_label = ctk.CTkLabel(counters, text="", font=self.hint_font, anchor="w",
+                                           text_color=("#c62828", "#ff6b6b"))
+        self.problems_label.grid(row=0, column=1, sticky="w")
 
-        # 8. Logs
-        self.log_textbox = ctk.CTkTextbox(self, state="disabled")
-        self.log_textbox.grid(row=9, column=0, padx=20, pady=(10, 20), sticky="nsew")
+        actions = ctk.CTkFrame(panel, fg_color="transparent")
+        actions.grid(row=4, column=0, sticky="ew", padx=18, pady=(12, 6))
+        actions.grid_columnconfigure(0, weight=3)
+        actions.grid_columnconfigure(1, weight=1)
+        self.start_button = ctk.CTkButton(actions, text="Start download", height=42,
+                                          font=ctk.CTkFont(size=15, weight="bold"),
+                                          command=self.start_download_thread)
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.stop_button = ctk.CTkButton(actions, text="Stop", height=42, state="disabled",
+                                         fg_color=("#d33f49", "#b3333c"), hover_color=("#b3333c", "#8f2830"),
+                                         command=self.stop_download)
+        self.stop_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-        self.stop_event = threading.Event()
+        log_header = ctk.CTkFrame(panel, fg_color="transparent")
+        log_header.grid(row=5, column=0, sticky="ew", padx=18, pady=(10, 4))
+        log_header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(log_header, text="Activity", font=self.section_font).grid(row=0, column=0, sticky="w")
+        self.open_folder_button = ctk.CTkButton(log_header, text="Open folder", width=100, state="disabled",
+                                                fg_color="transparent", border_width=1,
+                                                text_color=("gray10", "gray90"), command=self.open_output_folder)
+        self.open_folder_button.grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(log_header, text="Clear", width=70, fg_color="transparent", border_width=1,
+                      text_color=("gray10", "gray90"), command=self.clear_log).grid(row=0, column=2)
 
-        self.toggle_tts_option()
-        self.toggle_range_option()
+        self.log_textbox = ctk.CTkTextbox(panel, state="disabled", wrap="word",
+                                          font=ctk.CTkFont(family="Consolas", size=12))
+        self.log_textbox.grid(row=6, column=0, sticky="nsew", padx=18, pady=(0, 18))
+        # (light-mode color, dark-mode color) per log line kind
+        self._log_tag_colors = {"error": ("#c62828", "#ff6b6b"), "warning": ("#b26a00", "#f0b44c"),
+                                "success": ("#2e7d32", "#5fd38d"), "muted": ("gray45", "gray60")}
+        self._apply_log_colors()
 
+    # ---------- settings ----------
+
+    def _hwnd(self):
+        try:
+            import ctypes
+            return ctypes.windll.user32.GetParent(self.winfo_id())
+        except Exception:
+            return None
+
+    @staticmethod
+    def _set_from_label(var, labels, label, callback):
+        for value, text in labels.items():
+            if text == label:
+                var.set(value)
+        callback()
+
+    def _on_appearance_changed(self, label):
+        mode = {v: k for k, v in self.APPEARANCE_LABELS.items()}[label]
+        ctk.set_appearance_mode(mode)
+        self._apply_log_colors()
+        self._save_settings()
+
+    def _apply_log_colors(self):
+        dark = ctk.get_appearance_mode() == "Dark"
+        for tag, (light_color, dark_color) in self._log_tag_colors.items():
+            self.log_textbox.tag_config(tag, foreground=dark_color if dark else light_color)
+
+    def _on_notify_setting_changed(self):
+        self.notifier.update(**{key: var.get() for key, var in self.notify_vars.items()})
+        self._save_settings()
+
+    def _save_settings(self):
+        appearance = {v: k for k, v in self.APPEARANCE_LABELS.items()}.get(self.appearance_var.get(), "dark")
+        save_gui_settings({
+            "output_dir": self.path_entry.get().strip() or None,
+            "format": self.format_var.get(),
+            "tts": bool(self.tts_var.get()),
+            "voice": self.voice_var.get(),
+            "rate": self.rate_var.get().strip() or "+0%",
+            "pitch": self.pitch_var.get().strip() or "+0Hz",
+            "library_path": self.library_path_entry.get().strip() or None,
+            "appearance": appearance,
+            "notifications": {key: var.get() for key, var in self.notify_vars.items()},
+        })
+
+    def _on_close(self):
+        try:
+            self._save_settings()
+            if self.state() == "normal":
+                save_gui_settings({"geometry": self.geometry()})
+        finally:
+            self.destroy()
+
+    def _init_patreon_cookie(self, settings):
         # One saved Patreon cookie, shared with the schedule window and scheduled
         # runs. Older versions kept it in the GUI settings - move it over.
-        settings = load_gui_settings()
         if settings.get("patreon_cookie"):
             patreon_schedule.save_session_cookie(settings["patreon_cookie"])
             save_gui_settings({"patreon_cookie": None})
         self.patreon_cookie_var.set(patreon_schedule.load_config().get("session_cookie", ""))
         self.patreon_cookie_var.trace_add("write", lambda *_args: self._on_cookie_changed())
 
+    def _init_ffmpeg(self, settings):
         saved_ffmpeg_dir = settings.get("ffmpeg_dir", "")
         if TTS_AVAILABLE:
             def has_ffmpeg(directory):
@@ -436,9 +602,16 @@ class App(ctk.CTk):
             self.ffmpeg_dir_var.set(saved_ffmpeg_dir)
             if TTS_AVAILABLE:
                 secondary.set_ffmpeg_dir(saved_ffmpeg_dir)
+        self._update_ffmpeg_status()
 
+    def _update_ffmpeg_status(self):
         if not TTS_AVAILABLE:
-            self.log("Note: edge-tts is not installed, so audio narration is unavailable. Run 'pip install -r requirements.txt' to enable it.")
+            text = "Narration needs the edge-tts package (pip install -r requirements.txt)."
+        elif secondary.check_ffmpeg_availability():
+            text = "✓ FFmpeg found - narration and audiobooks are ready."
+        else:
+            text = "FFmpeg not found. Install it (winget install Gyan.FFmpeg) or browse to its 'bin' folder."
+        self.ffmpeg_status.configure(text=text)
 
     def _on_cookie_changed(self):
         cookie = self.patreon_cookie_var.get().strip()
@@ -457,10 +630,11 @@ class App(ctk.CTk):
         )
 
     def browse_folder(self):
-        folder = filedialog.askdirectory()
+        folder = filedialog.askdirectory(title="Choose where to save books (each gets its own subfolder)")
         if folder:
             self.path_entry.delete(0, "end")
             self.path_entry.insert(0, folder)
+            self._save_settings()
 
     def browse_ffmpeg_dir(self):
         folder = filedialog.askdirectory(title="Select the folder containing ffmpeg.exe and ffprobe.exe")
@@ -479,6 +653,7 @@ class App(ctk.CTk):
                 self.log(f"FFmpeg found using folder: {directory}")
             else:
                 self.log(f"Warning: could not find ffmpeg.exe/ffprobe.exe in: {directory}")
+        self._update_ffmpeg_status()
 
     def browse_library_file(self):
         path = filedialog.asksaveasfilename(
@@ -488,6 +663,7 @@ class App(ctk.CTk):
         if path:
             self.library_path_entry.delete(0, "end")
             self.library_path_entry.insert(0, path)
+            self._save_settings()
 
     def get_library_path(self):
         path = self.library_path_entry.get().strip()
@@ -543,16 +719,16 @@ class App(ctk.CTk):
         self.set_queued_urls(urls)
         self.range_var.set("full")
         self.toggle_range_option()
+        self.tabs.set("Download")
         self.log(f"Checking {len(urls)} tracked fiction(s) for updates...")
         self.start_download_thread()
 
     def toggle_tts_option(self):
         is_text = self.format_var.get() == "text"
-        if is_text and TTS_AVAILABLE:
-            self.tts_switch.configure(state="normal")
-        else:
-            self.tts_switch.configure(state="disabled")
-            self.tts_var.set(False)
+        self.format_seg_var.set(self.FORMAT_LABELS[self.format_var.get()])
+        # The switch keeps its value while EPUB is selected, so flipping back to
+        # Text restores what the user had chosen.
+        self.tts_switch.configure(state="normal" if is_text and TTS_AVAILABLE else "disabled")
 
         tts_on = is_text and TTS_AVAILABLE and self.tts_var.get()
         state = "readonly" if tts_on else "disabled"
@@ -561,20 +737,32 @@ class App(ctk.CTk):
         self.rate_entry.configure(state=entry_state)
         self.pitch_entry.configure(state=entry_state)
 
+        if not TTS_AVAILABLE:
+            hint = "Narration isn't available: the edge-tts package is missing."
+        elif not is_text:
+            hint = "Narration works with the Text format - switch to 'Text (+ audio)' on the Download tab."
+        elif tts_on:
+            hint = "Each chapter gets an MP3, and the whole book becomes one .m4b audiobook with chapter markers."
+        else:
+            hint = "Turn on to also create MP3s and an .m4b audiobook."
+        self.tts_hint.configure(text=hint)
+        self._save_settings()
+
     def toggle_range_option(self):
         is_start = self.range_var.get() == "start"
+        self.range_seg_var.set(self.RANGE_LABELS[self.range_var.get()])
         self.chapter_entry.configure(state="normal" if is_start else "disabled")
-        # Fetch Chapters stays clickable either way; picking a chapter switches to "Start from".
+        # "Pick chapter..." stays clickable either way; picking one switches to "Start from".
 
     def fetch_chapters_for_dropdown(self):
         if getattr(self, "_fetching_chapters", False):
             return
         urls = [u for u in self.get_queued_urls() if not main_patreon.is_patreon_url(u)]
         if not urls:
-            self.log("Error: Paste a RoyalRoad fiction URL into the queue box first, then click 'Fetch Chapters'.")
+            self.log("Error: Paste a RoyalRoad fiction URL into the Download box first, then click 'Pick chapter...'.")
             return
         if len(urls) > 1:
-            self.log("Error: 'Fetch Chapters' works on one fiction at a time - leave just one RoyalRoad URL in the queue box.")
+            self.log("Error: 'Pick chapter...' works on one fiction at a time - leave just one RoyalRoad link in the Download box.")
             return
 
         try:
@@ -589,7 +777,7 @@ class App(ctk.CTk):
             return
 
         self._fetching_chapters = True
-        self.fetch_chapters_button.configure(state="disabled", text="Fetching...")
+        self.fetch_chapters_button.configure(state="disabled", text="Loading...")
         self.log(f"Fetching chapter list for {url}...")
 
         thread = threading.Thread(target=self._fetch_chapters_worker, args=(url,))
@@ -610,13 +798,13 @@ class App(ctk.CTk):
         self._fetching_chapters = False
         self._fetched_chapters = chapters
         self._fetched_chapters_url = url
-        self.fetch_chapters_button.configure(state="normal", text="Fetch Chapters")
+        self.fetch_chapters_button.configure(state="normal", text="Pick chapter...")
         self.log(f"Fetched {len(chapters)} chapters - pick one from the list.")
         ChapterPickerDialog(self, chapters, self._on_chapter_picked)
 
     def _on_chapters_fetch_failed(self, error):
         self._fetching_chapters = False
-        self.fetch_chapters_button.configure(state="normal", text="Fetch Chapters")
+        self.fetch_chapters_button.configure(state="normal", text="Pick chapter...")
         self.log(f"Error fetching chapter list: {error}")
 
     def _on_chapter_picked(self, chapter):
@@ -645,17 +833,102 @@ class App(ctk.CTk):
                     normalized = set()
                 if self._picked_chapter_url not in normalized:
                     self.log("Note: the picked chapter belongs to a fiction that's no longer in the queue - "
-                             "click 'Fetch Chapters' again for the new URL.")
+                             "click 'Pick chapter...' again for the new link.")
                     return ""
             return picked.get("href") or str(picked["index"] + 1)
         match = CHAPTER_OPTION_RE.match(raw)
         return match.group(1) if match else raw
 
+    @staticmethod
+    def _classify(message):
+        lower = message.lower()
+        body = lower.lstrip("[]0123456789/ ")
+        if "error" in lower or "failed" in lower or "critical" in lower or "blocked" in lower:
+            return "error"
+        if "warning" in lower or body.startswith(("note:", "skipped:", "stopping", "stopped")):
+            return "warning"
+        if body.startswith(("skipping", "re-checking", "generating audio")):
+            return "muted"
+        if any(word in lower for word in ("saved", "finished", "all chapters processed", "successfully", "done:", "fetched")):
+            return "success"
+        return None
+
     def log(self, message):
+        tag = self._classify(message)
         self.log_textbox.configure(state="normal")
-        self.log_textbox.insert("end", message + "\n")
+        self.log_textbox.insert("end", message + "\n", tag or ())
+        # Keep long runs responsive: drop the oldest lines past the limit.
+        line_count = int(self.log_textbox.index("end-1c").split(".")[0])
+        if line_count > self.MAX_LOG_LINES:
+            self.log_textbox.delete("1.0", f"{line_count - self.MAX_LOG_LINES}.0")
         self.log_textbox.see("end")
         self.log_textbox.configure(state="disabled")
+
+    def clear_log(self):
+        self.log_textbox.configure(state="normal")
+        self.log_textbox.delete("1.0", "end")
+        self.log_textbox.configure(state="disabled")
+
+    def open_output_folder(self):
+        folder = getattr(self, "_last_folder", None) or self.path_entry.get().strip() or APP_DIR
+        if os.path.isdir(folder):
+            os.startfile(folder)
+        else:
+            self.log(f"Folder doesn't exist yet: {folder}")
+
+    # ---------- status panel ----------
+
+    def _reset_status(self):
+        self.status_title.configure(text="Ready")
+        self.status_detail.configure(text="Paste fiction links on the Download tab, then press Start download.")
+        self.counters_label.configure(text="")
+        self.problems_label.configure(text="")
+        self._counts = {"saved": 0, "audio": 0, "problems": 0}
+
+    def _refresh_counters(self):
+        c = self._counts
+        parts = [f"{c['saved']} chapter(s) saved"]
+        if c["audio"]:
+            parts.append(f"{c['audio']} narrated")
+        self.counters_label.configure(text="  ·  ".join(parts))
+        self.problems_label.configure(text=f"  ·  {c['problems']} problem(s) - see the log" if c["problems"] else "")
+
+    def _on_event(self, kind, **info):
+        """Download events (from the worker thread) -> status panel + notifications."""
+        self.notifier.handle(kind, **info)
+        self.after(0, lambda: self._apply_event(kind, info))
+
+    def _apply_event(self, kind, info):
+        queue = ""
+        if (info.get("queue_total") or 0) > 1:
+            queue = f"Book {info.get('position')} of {info['queue_total']}  ·  "
+        if kind == "book_started":
+            self.status_title.configure(text=info.get("book") or "Downloading")
+            self.status_detail.configure(text=f"{queue}{info.get('total')} chapters")
+            self._last_folder = info.get("folder")
+            self.open_folder_button.configure(state="normal")
+        elif kind == "chapter_saved":
+            self._counts["saved"] += 1
+            if info.get("with_audio"):
+                self._counts["audio"] += 1
+            self.status_detail.configure(
+                text=f"{queue}Chapter {info.get('number')} of {info.get('total')}: {info.get('chapter')}")
+        elif kind in ("chapter_failed", "audio_failed", "book_failed"):
+            self._counts["problems"] += 1
+        elif kind == "book_done":
+            if info.get("finished"):
+                self.status_detail.configure(text=f"{queue}Finished")
+        elif kind == "queue_done":
+            failed = info.get("failed") or []
+            if info.get("stopped_by_user"):
+                self.status_title.configure(text="Stopped")
+            elif failed:
+                self.status_title.configure(text=f"Finished with problems ({len(failed)} book(s))")
+            else:
+                self.status_title.configure(text="All done")
+        self._refresh_counters()
+
+    # ---------- running ----------
 
     def start_download_thread(self):
         urls = self.get_queued_urls()
@@ -664,47 +937,29 @@ class App(ctk.CTk):
             path = None  # Use default
 
         if not urls:
-            self.log("Error: Please enter at least one URL.")
+            self.log("Error: Paste at least one fiction link on the Download tab.")
+            self.tabs.set("Download")
             return
 
         patreon_cookie = self.patreon_cookie_var.get().strip()
         if any(main_patreon.is_patreon_url(url) for url in urls) and not patreon_cookie:
-            self.log("Error: Patreon URLs need your Patreon session_id cookie (see the README for how to find it).")
+            self.log("Error: Patreon links need your Patreon session_id cookie (Patreon tab; see the README for how to find it).")
+            self.tabs.set("Patreon")
             return
 
         start_from = None
         if self.range_var.get() == "start":
             start_from = self.get_start_from_value(urls)
             if not start_from:
-                self.log("Error: Pick (or fetch and pick) a chapter to start from, or choose 'Full download'.")
+                self.log("Error: Pick a chapter to start from (or type its number), or choose 'All chapters'.")
                 return
             if len(urls) > 1:
                 self.log("Note: 'Start from' only applies to the fiction it matches; other queued fictions will download in full.")
 
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.progress_bar.set(0)
-        self.overall_progress_bar.set(0)
-        self.stop_event.clear()
-
-        thread = threading.Thread(target=self.run_download, args=(urls, path, start_from, patreon_cookie))
-        thread.daemon = True
-        thread.start()
-
-    def stop_download(self):
-        self.log("Stopping... (finishing the current step - audio generation can take a moment)")
-        self.stop_event.set()
-        self.stop_button.configure(state="disabled")
-
-    def run_download(self, urls, path, start_from=None, patreon_cookie=""):
-        try:
-            self.update_status_from_thread(f"Starting download for {len(urls)} URL(s)...", None, len(urls))
-
-            tts_on = self.tts_var.get() and self.format_var.get() == "text" and TTS_AVAILABLE
-            patreon_urls = [url for url in urls if main_patreon.is_patreon_url(url)]
-            royalroad_urls = [url for url in urls if not main_patreon.is_patreon_url(url)]
-
-            common = dict(
+        # Read every widget value here, on the UI thread - Tkinter isn't thread-safe.
+        tts_on = bool(self.tts_var.get()) and self.format_var.get() == "text" and TTS_AVAILABLE
+        options = dict(
+            common=dict(
                 output_format=self.format_var.get(),
                 enable_tts=tts_on,
                 base_output_path=path,
@@ -712,15 +967,46 @@ class App(ctk.CTk):
                 tts_voice=self.voice_var.get() if tts_on else None,
                 tts_rate=self.rate_var.get() if tts_on else None,
                 tts_pitch=self.pitch_var.get() if tts_on else None,
-                ffmpeg_dir=self.ffmpeg_dir_var.get().strip() or None if tts_on else None,
-            )
+                ffmpeg_dir=(self.ffmpeg_dir_var.get().strip() or None) if tts_on else None,
+            ),
+            retry_locked=bool(self.retry_locked_var.get()),
+            book_name=self.book_name_var.get().strip() or None,
+        )
+        self._save_settings()
+
+        self.start_button.configure(state="disabled", text="Downloading...")
+        self.stop_button.configure(state="normal")
+        self.progress_bar.set(0)
+        self.overall_progress_bar.set(0)
+        self._reset_status()
+        self.status_title.configure(text="Starting...")
+        self.status_detail.configure(text=f"{len(urls)} link(s) queued")
+        self.stop_event.clear()
+
+        thread = threading.Thread(target=self.run_download, args=(urls, start_from, patreon_cookie, options))
+        thread.daemon = True
+        thread.start()
+
+    def stop_download(self):
+        self.log("Stopping... (finishing the current step - audio generation can take a moment)")
+        self.stop_event.set()
+        self.stop_button.configure(state="disabled")
+        self.status_title.configure(text="Stopping...")
+
+    def run_download(self, urls, start_from, patreon_cookie, options):
+        common = options["common"]
+        try:
+            self.update_status_from_thread(f"Starting download for {len(urls)} URL(s)...", None, len(urls))
+            patreon_urls = [url for url in urls if main_patreon.is_patreon_url(url)]
+            royalroad_urls = [url for url in urls if not main_patreon.is_patreon_url(url)]
 
             if royalroad_urls:
                 main.download_queue(
                     royalroad_urls,
                     status_callback=lambda msg, progress=None, total=len(royalroad_urls): self.update_status_from_thread(msg, progress, total),
                     start_from=start_from,
-                    retry_locked=self.retry_locked_var.get(),
+                    retry_locked=options["retry_locked"],
+                    event_callback=self._on_event,
                     **common,
                 )
 
@@ -728,14 +1014,18 @@ class App(ctk.CTk):
                 main_patreon.download_patreon(
                     patreon_urls,
                     patreon_cookie,
-                    book_name=self.book_name_var.get().strip() or None,
+                    book_name=options["book_name"],
                     status_callback=lambda msg, progress=None: self.update_status_from_thread(msg, progress, 1),
                     **common,
                 )
+                if not self.stop_event.is_set():
+                    self._on_event("book_done", book="Patreon posts", finished=True, folder=None)
+                    self._on_event("queue_done", queue_total=1, failed=[], stopped_by_user=False)
 
             self.update_status_from_thread("DONE: Process completed (or stopped).", 1.0, len(urls))
         except Exception as e:
             self.update_status_from_thread(f"CRITICAL ERROR: {e}", None, len(urls))
+            self._on_event("book_failed", book=None, reason=str(e))
         finally:
             self.after(0, self.reset_ui)
 
@@ -758,9 +1048,10 @@ class App(ctk.CTk):
             self.overall_progress_bar.set(progress)
 
     def reset_ui(self):
-        self.start_button.configure(state="normal")
+        self.start_button.configure(state="normal", text="Start download")
         self.stop_button.configure(state="disabled")
-
+        if self.status_title.cget("text") in ("Starting...", "Stopping..."):
+            self.status_title.configure(text="Stopped" if self.stop_event.is_set() else "Ready")
 
 if __name__ == "__main__":
     # Scheduled Patreon checks launch the packaged .exe with --run-book <id>

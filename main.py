@@ -624,13 +624,15 @@ def save_chapter(output_directory, cache_dir, output_format, manifest, chapter_i
 def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch, log, progress=None):
     """Generate narration for a downloaded chapter if it doesn't have any yet -
     independent of whether the text was just downloaded or already existed from
-    an earlier run, so enabling TTS later still backfills older chapters."""
+    an earlier run, so enabling TTS later still backfills older chapters.
+
+    Returns "made", "skipped" (nothing to do), or the failure reason."""
     entry = manifest.get(chapter_id)
     if not entry or entry.get("status") != "ok":
-        return
+        return "skipped"
     audio_filename = entry.get("audio_file")
     if audio_filename and os.path.exists(os.path.join(output_directory, audio_filename)):
-        return
+        return "skipped"
 
     log("  generating audio...", progress)
     try:
@@ -641,11 +643,14 @@ def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_
             entry["audio_file"] = os.path.basename(mp3_path)
             manifest[chapter_id] = entry
             save_manifest(output_directory, manifest)
-        else:
-            reason = getattr(secondary, "last_error", None) or "unknown error"
-            log(f"  Audio generation failed: {reason} The text is saved; audio will be retried on the next run.", progress)
+            log("  audio saved", progress)
+            return "made"
+        reason = getattr(secondary, "last_error", None) or "unknown error"
+        log(f"  Audio generation failed: {reason} The text is saved; audio will be retried on the next run.", progress)
+        return reason
     except Exception as e:
         log(f"  Audio failed: {e}", progress)
+        return str(e) or e.__class__.__name__
 
 
 def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
@@ -702,14 +707,25 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
 def download_chapters(fiction, output_format="epub", enable_tts=False, status_callback=None,
                        base_output_path=None, stop_event=None,
                        tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
-                       retry_locked=False):
+                       retry_locked=False, event_callback=None):
     """Download one fiction. Returns True if it finished (every chapter was
-    processed), False if it failed, was stopped, or was cut short."""
+    processed), False if it failed, was stopped, or was cut short.
+
+    `event_callback(kind, **info)`, if given, receives structured progress
+    events for notifications: "book_started", "chapter_saved",
+    "chapter_failed", "audio_failed" and "book_done"."""
     def log(message, progress=None):
         if status_callback:
             status_callback(message, progress)
         else:
             print(message)
+
+    def emit(kind, **info):
+        if event_callback:
+            try:
+                event_callback(kind, **info)
+            except Exception as e:  # a notification problem must never break a download
+                print(f"Event callback failed for {kind}: {e}")
 
     if enable_tts and output_format == "text":
         tts_settings = prepare_tts(log, tts_voice, tts_rate, tts_pitch, ffmpeg_dir)
@@ -788,6 +804,8 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
 
     stopped_early = False
     consecutive_failures = 0
+    counts = {"saved": 0, "failed": 0, "audio_made": 0, "audio_failed": 0}
+    emit("book_started", book=book_name, total=total_chapters, start=start_index + 1, folder=output_directory)
 
     # Map RoyalRoad's numeric chapter ids to existing manifest keys, so a chapter
     # whose link changed (author renamed the fiction/chapter slug) is still
@@ -831,6 +849,7 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
                 continue
             log(f"Re-checking '{chapter_title_raw}' (previously inaccessible)...", current_progress)
 
+        chapter_is_new = False
         # A missing cached/output file falls through and gets re-downloaded
         if chapter_file_exists(output_directory, cache_dir, output_format, existing_entry):
             log(f"Skipping '{chapter_title_raw}' (Already downloaded)", current_progress)
@@ -861,7 +880,10 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
 
             if failure:
                 consecutive_failures += 1
+                counts["failed"] += 1
                 log(f"Error fetching '{chapter_title_raw}': {failure}. Will retry on next run.", current_progress)
+                emit("chapter_failed", book=book_name, chapter=chapter_title_raw, number=index + 1,
+                     total=total_chapters, reason=failure)
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                     log(f"Error: {consecutive_failures} chapters in a row failed - stopping this fiction instead of "
                         "hammering the site. Chapters downloaded so far are kept; run it again later to continue.")
@@ -883,23 +905,43 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
 
             save_chapter(output_directory, cache_dir, output_format, manifest, chapter_id, index,
                          f"{index + 1:04d}", chapter_title_raw, p_tags, log, current_progress)
+            counts["saved"] += 1
+            chapter_is_new = True
 
+        audio_result = "skipped"
         if output_format == "text" and enable_tts:
-            ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch, log, current_progress)
+            audio_result = ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch,
+                                                log, current_progress)
+            if audio_result == "made":
+                counts["audio_made"] += 1
+            elif audio_result != "skipped":
+                counts["audio_failed"] += 1
+                emit("audio_failed", book=book_name, chapter=chapter_title_raw, number=index + 1,
+                     total=total_chapters, reason=audio_result)
+        if chapter_is_new or audio_result == "made":
+            emit("chapter_saved", book=book_name, chapter=chapter_title_raw, number=index + 1,
+                 total=total_chapters, with_audio=audio_result == "made")
 
     finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
                   enable_tts, log, stopped_early=stopped_early, cover_path=cover_path)
 
+    stopped_by_user = bool(stop_event and stop_event.is_set())
     if not stopped_early:
         log("All chapters processed.", 1.0)
+    emit("book_done", book=book_name, folder=output_directory, finished=not stopped_early,
+         stopped_by_user=stopped_by_user, **counts)
     return not stopped_early
 
 
 def download_queue(urls, output_format="epub", enable_tts=False, status_callback=None,
                     base_output_path=None, stop_event=None,
                     tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
-                    retry_locked=False):
+                    retry_locked=False, event_callback=None):
     """Download a list of fictions sequentially, prefixing log lines with queue position.
+
+    Events (see download_chapters) are passed through with `position`/`queue_total`
+    added, plus "book_failed" for a fiction that couldn't be processed at all and
+    a final "queue_done".
 
     `start_from` (a chapter number or chapter URL) only makes sense for a single
     fiction; if it doesn't match a given fiction's chapters, that fiction is
@@ -921,7 +963,19 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
             else:
                 print(f"{prefix}{message}")
 
+        def queue_event(kind, i=i, total=total, url=url, **info):
+            if event_callback:
+                event_callback(kind, position=i + 1, queue_total=total, url=url, **info)
+
+        book_seen = []
+
+        def tracking_event(kind, **info):
+            if kind == "book_started":
+                book_seen.append(info.get("book"))
+            queue_event(kind, **info)
+
         queue_log(f"Starting: {url}")
+        error_text = None
         try:
             ok = download_chapters(
                 url,
@@ -936,16 +990,25 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
                 start_from=start_from,
                 ffmpeg_dir=ffmpeg_dir,
                 retry_locked=retry_locked,
+                event_callback=tracking_event if event_callback else None,
             )
         except Exception as e:
             ok = False
             hint = ""
             if isinstance(e, OSError):
                 hint = " (check that the output folder exists, is writable and the disk isn't full)"
-            queue_log(f"Error: unexpected problem with this fiction: {e.__class__.__name__}: {e}{hint}. "
+            error_text = f"{e.__class__.__name__}: {e}"
+            queue_log(f"Error: unexpected problem with this fiction: {error_text}{hint}. "
                       "Moving on to the next one.")
         if not ok and not (stop_event and stop_event.is_set()):
             failed.append(url)
+            if not book_seen or error_text:
+                # Never got as far as the chapter loop (bad URL, blocked, crash...).
+                try:
+                    queue_event("book_failed", book=book_seen[0] if book_seen else None,
+                                reason=error_text or "couldn't load the fiction page - see the log")
+                except Exception as e:
+                    print(f"Event callback failed for book_failed: {e}")
 
     if total > 1 and failed:
         message = f"{len(failed)} of {total} fiction(s) didn't finish - see the errors above:\n  " + "\n  ".join(failed)
@@ -953,6 +1016,12 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
             status_callback(message, None)
         else:
             print(message)
+    if event_callback:
+        try:
+            event_callback("queue_done", queue_total=total, failed=list(failed),
+                           stopped_by_user=bool(stop_event and stop_event.is_set()))
+        except Exception as e:
+            print(f"Event callback failed for queue_done: {e}")
     return failed
 
 

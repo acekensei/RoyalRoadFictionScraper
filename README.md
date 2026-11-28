@@ -66,7 +66,15 @@ download_queue(["<url1>", "<url2>"], output_format="text", enable_tts=True)
 ```bash
 python gui.py
 ```
-Paste one or more fiction URLs (one per line), pick an output folder (optional), choose EPUB or Text, and click **Start Download**. When Text is selected you can enable audio narration, pick a voice/rate/pitch, and set an "FFmpeg folder" if it isn't on your `PATH` (this is remembered for next time). Choose "Full download", or "Start from:" and click **Fetch Chapters** (with exactly one URL in the box) to open a searchable, scrollable picker of the fiction's real chapters instead of typing a chapter number or URL by hand — only applies to a single-fiction download. Use the library row to save the current URLs for later, reload them into the queue, or re-check everything you're tracking for updates. Two progress bars show the current fiction's progress and the overall queue progress.
+Settings are on tabs on the left; the right side shows what's happening (current book and chapter, counts, progress bars, and a color-coded activity log).
+
+- **Download**: paste one or more fiction URLs (one per line), choose where to save, and pick EPUB or Text. Choose "All chapters", or "Start from chapter" and click **Pick chapter...** (with exactly one URL in the box) to open a searchable picker of the fiction's real chapters - type a number to jump to it.
+- **Audio**: with the Text format, turn on narration and pick a voice, speed and pitch. FFmpeg is found automatically (including winget installs); set its folder only if it isn't.
+- **Library**: save the queued URLs for later, load them back, or check everything you follow for new chapters in one click.
+- **Patreon**: session cookie, book name and scheduled checks (see below).
+- **Notifications**: chimes and Windows desktop notifications when a chapter finishes, something fails, or a whole book/queue is done. Failures close together are combined into one notification, and clicking a "finished" notification opens the book's folder. Use **Test sounds and notification** to check they work (if no notification appears, Windows' Do Not Disturb/Focus may be on).
+
+Everything you set (output folder, format, voice, notifications, light/dark theme, window size) is remembered next time.
 
 The script creates a folder named after each fiction (in the chosen output folder, or the current directory by default). Inside it you'll find:
 - `<Fiction Name>.epub`, with cover/author/description if available (EPUB mode), or
