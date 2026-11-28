@@ -6,14 +6,16 @@ This Python tool downloads RoyalRoad fictions and saves them locally as a single
 
 - Downloads all available chapters from a given RoyalRoad fiction URL.
 - **EPUB mode**: assembles the whole fiction into a single EPUB with a table of contents, cover image, author, and description pulled from the fiction page.
-- **Text mode**: saves each chapter as its own numbered `.txt` file, plus a combined full-novel `.txt` file. Optionally generates MP3 narration per chapter via Microsoft Edge's text-to-speech, then combines all of them into a single `.m4b` audiobook with chapter markers.
-- Choose the TTS voice, speech rate, and pitch.
+- **Text mode**: saves each chapter as its own numbered `.txt` file, plus a combined full-novel `.txt` file. Optionally generates MP3 narration per chapter via Microsoft Edge's text-to-speech, then combines all of them into an `.m4b` audiobook with chapter markers, title/author tags and the cover embedded.
+- Narration runs in the background while the next chapters download, and the audiobook is only rebuilt when its chapters changed. Long books can be split into parts of at most N hours.
+- Choose the TTS voice (preview it first, or load all ~300 of Microsoft's voices), speech rate, and pitch.
 - Resumable: chapters are tracked by URL in a per-fiction manifest, so re-running only fetches new or previously-failed chapters (and backfills narration if you enable TTS later).
 - Automatically retries transient network errors and rate-limiting (HTTP 429/5xx) with backoff.
 - Detects and skips chapters that appear to be patron-only/removed instead of saving empty content.
-- **Chapter range**: do a full download, or start from a specific chapter number or chapter URL (e.g. to skip a prologue, or grab only recent chapters) instead of the whole fiction.
-- **Batch/queue downloads**: pass multiple fiction URLs (CLI flag, a queue file, or the GUI) to download them one after another.
-- **Library tracking**: save a list of fictions you follow and re-check all of them for new chapters in one command/click.
+- **Chapter range**: download everything, or only from/to specific chapters (by number or chapter URL).
+- **Batch/queue downloads**: pass multiple fiction URLs (CLI flag, a queue file, or the GUI) to download them one after another. If the app is closed mid-queue, it offers to resume next time; after a run with problems, one click retries just those fictions.
+- **Library tracking**: a list of the fictions you follow, with covers, chapter counts and "N new" badges; update one or all of them, or have them checked automatically every day (Windows Task Scheduler) with a notification when new chapters arrive.
+- **Notifications**: sounds and Windows notifications when chapters/books finish or something fails, and the app can minimize to the system tray while it works.
 - **Patreon posts**: download posts you already have access to (e.g. advance chapters) using your own Patreon login cookie, as EPUB or text with the same audio narration/audiobook support.
 - **Scheduled Patreon audiobooks**: track Patreon books, pick the days/times to check them, start narration from a chosen chapter, and have new MP3s/M4B/EPUB copied to a cloud-synced folder such as pCloud.
 - Command-line interface with `argparse` for scripting/automation, and a graphical interface with progress bars, a stop button, and a folder picker.
@@ -41,6 +43,8 @@ python main.py <url> --format text --tts --voice en-US-JennyNeural --rate +10% -
 python main.py <url> --format text --tts --ffmpeg-dir "C:\ffmpeg\bin"   # if FFmpeg isn't on PATH
 python main.py <url> --start-chapter 50                      # skip everything before chapter 50
 python main.py <url> --start-chapter "https://www.royalroad.com/fiction/12345/.../chapter/98765/..."
+python main.py <url> --start-chapter 50 --end-chapter 80     # only chapters 50-80
+python main.py <url> --format text --tts --split-hours 20    # audiobook in parts of at most 20 hours
 python main.py --queue-file urls.txt --format epub          # batch download from a file, one URL per line
 python main.py --add-to-library <url>                        # track a fiction for later
 python main.py --check-library --format epub                 # (re)download every tracked fiction
@@ -68,13 +72,13 @@ python gui.py
 ```
 Settings are on tabs on the left; the right side shows what's happening (current book and chapter, counts, progress bars, and a color-coded activity log).
 
-- **Download**: paste one or more fiction URLs (one per line), choose where to save, and pick EPUB or Text. Choose "All chapters", or "Start from chapter" and click **Pick chapter...** (with exactly one URL in the box) to open a searchable picker of the fiction's real chapters - type a number to jump to it.
-- **Audio**: with the Text format, turn on narration and pick a voice, speed and pitch. FFmpeg is found automatically (including winget installs); set its folder only if it isn't.
-- **Library**: save the queued URLs for later, load them back, or check everything you follow for new chapters in one click.
+- **Download**: paste one or more fiction URLs (one per line), choose where to save, and pick EPUB or Text. Choose "All chapters", or "Choose a range" and fill in **From** and/or **To** - type a chapter number, or click **Pick...** (with exactly one URL in the box) to open a searchable picker of the fiction's real chapters.
+- **Audio**: with the Text format, turn on narration and pick a voice, speed and pitch (**Preview** plays a sample; **More voices...** loads every voice Microsoft offers). Optionally split the audiobook into parts of at most N hours. FFmpeg is found automatically (including winget installs); set its folder only if it isn't.
+- **Library**: your followed fictions as cards (cover, author, chapters downloaded, "N new" badge). **Check for new chapters** looks without downloading; **Update** downloads one; **Download all new chapters** does them all. Under **Automatic checks**, turn on "Every day at" with one or more times (e.g. `08:00, 20:00`) and press **Save**: Windows Task Scheduler then runs a hidden check even while the app is closed (the PC must be on), using your saved settings, and shows one notification listing the new chapters. Results go to `library_schedule.log` next to the app.
 - **Patreon**: session cookie, book name and scheduled checks (see below).
-- **Notifications**: chimes and Windows desktop notifications when a chapter finishes, something fails, or a whole book/queue is done. Failures close together are combined into one notification, and clicking a "finished" notification opens the book's folder. Use **Test sounds and notification** to check they work (if no notification appears, Windows' Do Not Disturb/Focus may be on).
+- **Notifications**: chimes and Windows desktop notifications when a chapter finishes (with narration on: once its audio is done), something fails, or a whole book/queue is done. Failures close together are combined into one notification, and clicking a "finished" notification opens the book's folder. Use **Test sounds and notification** to check they work (if no notification appears, Windows' Do Not Disturb/Focus may be on). Turn on **Minimize to the system tray** to tuck the app next to the clock while it works: hover the icon for progress, right-click to show it, stop the download or quit.
 
-Everything you set (output folder, format, voice, notifications, light/dark theme, window size) is remembered next time.
+If the app is closed (or crashes) mid-queue, a banner offers to **Resume** next time - already-downloaded chapters are skipped. After a run where something failed, a **Retry** button re-runs just those fictions (also re-checking chapters that looked patron-only). Everything you set (output folder, format, voice, notifications, light/dark theme, window size) is remembered next time.
 
 The script creates a folder named after each fiction (in the chosen output folder, or the current directory by default). Inside it you'll find:
 - `<Fiction Name>.epub`, with cover/author/description if available (EPUB mode), or

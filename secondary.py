@@ -252,7 +252,8 @@ def concatenate_audio(files, output_file):
     list_dir = os.path.dirname(output_file) or "."
     list_file_name = os.path.join(list_dir, f"list_{uuid.uuid4().hex[:8]}.txt")
     try:
-        with open(list_file_name, 'w', encoding='utf-8') as f:
+        # newline="\n": on Windows text mode would write \r\n, and FFmpeg keeps the \r
+        with open(list_file_name, 'w', encoding='utf-8', newline="\n") as f:
             for fname in files:
                 f.write(_concat_list_line(fname))
 
@@ -305,63 +306,130 @@ def _probe_duration_ms(file_path):
         return 0
 
 
-def build_audiobook(chapter_files, chapter_titles, output_path):
-    """Combine one finished audio file per chapter into a single M4B audiobook
-    with chapter markers (title + timestamp) for each chapter. Leaves the
-    per-chapter source files untouched."""
+def _ffmetadata_escape(value):
+    # Backslash first, or it would double-escape the escapes added after it.
+    return (str(value).replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;")
+            .replace("#", "\\#").replace("\n", "\\\n"))
+
+
+def _prepare_cover(cover_path, work_dir):
+    """A JPEG/PNG copy of the cover that FFmpeg can embed (RoyalRoad sometimes
+    serves WebP etc.). Returns (path, is_temporary) or (None, False)."""
+    if not cover_path or not os.path.exists(cover_path):
+        return None, False
+    if os.path.splitext(cover_path)[1].lower() in (".jpg", ".jpeg", ".png"):
+        return cover_path, False
+    try:
+        from PIL import Image
+        converted = os.path.join(work_dir, f"cover_{uuid.uuid4().hex[:8]}.jpg")
+        Image.open(cover_path).convert("RGB").save(converted, "JPEG", quality=92)
+        return converted, True
+    except Exception as e:
+        print(f"Could not convert cover for the audiobook: {e}")
+        return None, False
+
+
+def build_audiobook(chapter_files, chapter_titles, output_path, title=None, author=None, cover_path=None,
+                    album=None, durations_ms=None):
+    """Combine one finished audio file per chapter into an M4B audiobook with
+    chapter markers, title/author tags and (if given) embedded cover art.
+    Writes to a temporary file first, so a failed rebuild never destroys the
+    previous audiobook. Leaves the per-chapter source files untouched."""
+    global last_error
     if not chapter_files:
         return False
 
     out_dir = os.path.dirname(output_path) or "."
-    list_file_name = os.path.join(out_dir, f"list_{uuid.uuid4().hex[:8]}.txt")
-    metadata_file_name = os.path.join(out_dir, f"chapters_{uuid.uuid4().hex[:8]}.txt")
+    token = uuid.uuid4().hex[:8]
+    list_file_name = os.path.join(out_dir, f"list_{token}.txt")
+    metadata_file_name = os.path.join(out_dir, f"chapters_{token}.txt")
+    temp_output = os.path.join(out_dir, f".building_{token}.m4b")
+    cover_file, cover_is_temp = _prepare_cover(cover_path, out_dir)
 
     try:
-        with open(list_file_name, "w", encoding="utf-8") as f:
+        with open(list_file_name, "w", encoding="utf-8", newline="\n") as f:
             for fname in chapter_files:
                 f.write(_concat_list_line(fname))
 
         metadata_lines = [";FFMETADATA1"]
+        for key, value in (("title", title), ("artist", author), ("album_artist", author),
+                           ("album", album or title), ("genre", "Audiobook")):
+            if value:
+                metadata_lines.append(f"{key}={_ffmetadata_escape(value)}")
         cursor_ms = 0
-        for fname, title in zip(chapter_files, chapter_titles):
-            duration_ms = _probe_duration_ms(fname)
-            start_ms = cursor_ms
-            end_ms = cursor_ms + duration_ms
-            metadata_lines.append("[CHAPTER]")
-            metadata_lines.append("TIMEBASE=1/1000")
-            metadata_lines.append(f"START={start_ms}")
-            metadata_lines.append(f"END={end_ms}")
-            # Backslash first, or it would double-escape the escapes added after it.
-            escaped_title = (title.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;")
-                             .replace("#", "\\#").replace("\n", "\\\n"))
-            metadata_lines.append(f"title={escaped_title}")
-            cursor_ms = end_ms
+        for i, (fname, chapter_title) in enumerate(zip(chapter_files, chapter_titles)):
+            duration_ms = (durations_ms[i] if durations_ms and i < len(durations_ms) and durations_ms[i]
+                           else _probe_duration_ms(fname))
+            metadata_lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={cursor_ms}",
+                               f"END={cursor_ms + duration_ms}", f"title={_ffmetadata_escape(chapter_title)}"]
+            cursor_ms += duration_ms
 
-        with open(metadata_file_name, "w", encoding="utf-8") as f:
+        # newline="\n": on Windows text mode writes \r\n, and FFmpeg would keep the \r
+        # at the end of every tag and chapter title (e.g. "C_Mantis\r").
+        with open(metadata_file_name, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(metadata_lines))
 
-        cmd = [
-            get_ffmpeg_path(),
-            "-f", "concat", "-safe", "0", "-i", list_file_name,
-            "-i", metadata_file_name, "-map_metadata", "1",
-            "-c:a", "aac", "-b:a", "128k",
-            output_path, "-y",
-        ]
+        cmd = [get_ffmpeg_path(), "-f", "concat", "-safe", "0", "-i", list_file_name, "-i", metadata_file_name]
+        if cover_file:
+            cmd += ["-i", cover_file]
+        cmd += ["-map", "0:a", "-map_metadata", "1", "-map_chapters", "1"]
+        if cover_file:
+            cmd += ["-map", "2:v", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+        cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4", temp_output, "-y"]
         _run_hidden(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        os.replace(temp_output, output_path)
         print(f"Successfully created audiobook {output_path}")
         return True
     except subprocess.CalledProcessError as e:
         print(f"FFmpeg Error building audiobook: {e.stderr.decode('utf-8', 'replace')}")
-        global last_error
         last_error = f"FFmpeg failed to build the audiobook: {_ffmpeg_error_summary(e.stderr)}"
         return False
     except Exception as e:
         print(f"CRITICAL ERROR: Failed to build audiobook {output_path}: {e}")
+        last_error = f"Failed to build the audiobook: {e}"
         return False
     finally:
-        for f in (list_file_name, metadata_file_name):
-            if os.path.exists(f):
-                os.remove(f)
+        for f in (list_file_name, metadata_file_name, temp_output) + ((cover_file,) if cover_is_temp else ()):
+            if f and os.path.exists(f):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+
+
+def preview_voice(voice, rate="+0%", pitch="+0Hz", text=None):
+    """Narrate a short sample with the given voice settings and return the
+    path of a WAV file (playable with winsound), or None on failure (see last_error)."""
+    global last_error
+    import tempfile
+    sample = text or ("Hello! This is how chapters will sound with this voice. "
+                      "The storm rolled in over the mountains as the apprentice lit the lantern.")
+    work = os.path.join(tempfile.gettempdir(), "RoyalRoadScraper_preview")
+    os.makedirs(work, exist_ok=True)
+    mp3 = os.path.join(work, "preview.mp3")
+    wav = os.path.join(work, "preview.wav")
+    try:
+        asyncio.run(amain(sample, mp3, voice, rate, pitch))
+        _run_hidden([get_ffmpeg_path(), "-i", mp3, wav, "-y"], check=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        return wav
+    except Exception as e:
+        last_error = _explain_tts_error(e) if not isinstance(e, subprocess.CalledProcessError) else \
+            f"FFmpeg couldn't convert the preview: {_ffmpeg_error_summary(e.stderr)}"
+        return None
+
+
+async def _list_voices_async():
+    return await edge_tts.list_voices()
+
+
+def list_all_voices(language_prefix=None):
+    """Every voice Microsoft's service offers (optionally only one language,
+    e.g. 'en-'), as short names sorted by locale. Raises on network errors."""
+    voices = asyncio.run(_list_voices_async())
+    names = sorted({v["ShortName"] for v in voices
+                    if not language_prefix or v["ShortName"].startswith(language_prefix)})
+    return names
 
 # Delete temporary chunk files
 def cleanup_files(files):

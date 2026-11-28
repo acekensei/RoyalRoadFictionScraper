@@ -100,9 +100,15 @@ def _atomic_write_text(path, text):
             time.sleep(0.2 * (attempt + 1))
 
 
+# Guards every manifest change + save: chapters are downloaded on one thread
+# while narration runs on another, and both update the same manifest.
+MANIFEST_LOCK = threading.RLock()
+
+
 def save_manifest(output_directory, manifest):
     manifest_path = os.path.join(output_directory, MANIFEST_FILENAME)
-    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
+    with MANIFEST_LOCK:
+        _atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
 
 
 def _sleep(seconds, stop_event=None):
@@ -617,8 +623,19 @@ def save_chapter(output_directory, cache_dir, output_format, manifest, chapter_i
             f.write("".join(str(p) for p in p_tags))
         log(f"Cached '{chapter_title_raw}' for EPUB assembly", progress)
 
-    manifest[chapter_id] = {"status": "ok", "file": filename, "title": chapter_title_raw, "order": order}
-    save_manifest(output_directory, manifest)
+    with MANIFEST_LOCK:
+        manifest[chapter_id] = {"status": "ok", "file": filename, "title": chapter_title_raw, "order": order}
+        save_manifest(output_directory, manifest)
+
+
+def chapter_needs_audio(output_directory, manifest, chapter_id):
+    """True if a downloaded text chapter has no narration on disk yet."""
+    with MANIFEST_LOCK:
+        entry = manifest.get(chapter_id)
+        if not entry or entry.get("status") != "ok" or not entry.get("file", "").endswith(".txt"):
+            return False
+        audio_filename = entry.get("audio_file")
+    return not (audio_filename and os.path.exists(os.path.join(output_directory, audio_filename)))
 
 
 def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch, log, progress=None):
@@ -627,23 +644,26 @@ def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_
     an earlier run, so enabling TTS later still backfills older chapters.
 
     Returns "made", "skipped" (nothing to do), or the failure reason."""
-    entry = manifest.get(chapter_id)
-    if not entry or entry.get("status") != "ok":
+    if not chapter_needs_audio(output_directory, manifest, chapter_id):
         return "skipped"
-    audio_filename = entry.get("audio_file")
-    if audio_filename and os.path.exists(os.path.join(output_directory, audio_filename)):
-        return "skipped"
+    with MANIFEST_LOCK:
+        entry = dict(manifest[chapter_id])
 
-    log("  generating audio...", progress)
+    log(f"  narrating '{entry.get('title', '')}'...", progress)
     try:
         import secondary
         txt_path = os.path.join(output_directory, entry["file"])
         mp3_path = secondary.convert_text_file_to_audio(txt_path, voice=tts_voice, rate=tts_rate, pitch=tts_pitch)
         if mp3_path:
-            entry["audio_file"] = os.path.basename(mp3_path)
-            manifest[chapter_id] = entry
-            save_manifest(output_directory, manifest)
-            log("  audio saved", progress)
+            duration_ms = secondary._probe_duration_ms(mp3_path)
+            with MANIFEST_LOCK:
+                current = manifest.get(chapter_id, entry)
+                current["audio_file"] = os.path.basename(mp3_path)
+                if duration_ms:
+                    current["audio_ms"] = duration_ms
+                manifest[chapter_id] = current
+                save_manifest(output_directory, manifest)
+            log(f"  audio saved for '{entry.get('title', '')}'", progress)
             return "made"
         reason = getattr(secondary, "last_error", None) or "unknown error"
         log(f"  Audio generation failed: {reason} The text is saved; audio will be retried on the next run.", progress)
@@ -653,10 +673,110 @@ def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_
         return str(e) or e.__class__.__name__
 
 
+def _split_into_parts(durations_ms, split_hours):
+    """Group chapter indexes into consecutive parts of at most `split_hours`
+    each (a single chapter longer than that still gets its own part)."""
+    if not split_hours or split_hours <= 0:
+        return [list(range(len(durations_ms)))]
+    limit = split_hours * 3600 * 1000
+    parts, current, current_ms = [], [], 0
+    for i, ms in enumerate(durations_ms):
+        if current and current_ms + ms > limit:
+            parts.append(current)
+            current, current_ms = [], 0
+        current.append(i)
+        current_ms += ms
+    if current:
+        parts.append(current)
+    return parts
+
+
+def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log, cover_path=None,
+                     split_hours=0, audio_from_order=None, done_progress=None):
+    """(Re)build the .m4b audiobook(s) from the chapters' MP3s: embedded title,
+    author and cover, chapter markers, optionally split into parts of at most
+    `split_hours`. A part whose chapters haven't changed since it was last
+    built is left alone instead of being re-encoded."""
+    import hashlib
+    import secondary
+
+    with MANIFEST_LOCK:
+        meta = manifest.setdefault(META_KEY, {})
+        entries = sorted(
+            ((key, dict(entry)) for key, entry in manifest.items()
+             if key != META_KEY and entry.get("status") == "ok" and entry.get("audio_file")
+             and (audio_from_order is None or entry.get("order", 0) >= audio_from_order)),
+            key=lambda item: item[1].get("order", 0),
+        )
+    chapters = [(key, e) for key, e in entries if os.path.exists(os.path.join(output_directory, e["audio_file"]))]
+    if not chapters:
+        return []
+
+    # Durations are needed for chapter markers and splitting; cache them in the
+    # manifest so long books aren't re-probed on every run.
+    durations, probed = [], False
+    for key, e in chapters:
+        ms = e.get("audio_ms")
+        if not ms:
+            ms = secondary._probe_duration_ms(os.path.join(output_directory, e["audio_file"]))
+            with MANIFEST_LOCK:
+                if key in manifest and ms:
+                    manifest[key]["audio_ms"] = ms
+                    probed = True
+        durations.append(ms or 0)
+
+    parts = _split_into_parts(durations, split_hours)
+    author = meta.get("author")
+    built, wanted_names = [], set()
+    signatures = dict(meta.get("audiobook_signatures", {}))
+    for part_number, indexes in enumerate(parts, start=1):
+        name = f"{safe_book_name}.m4b" if len(parts) == 1 else f"{safe_book_name} - Part {part_number}.m4b"
+        wanted_names.add(name)
+        path = os.path.join(output_directory, name)
+        files = [os.path.join(output_directory, chapters[i][1]["audio_file"]) for i in indexes]
+        titles = [chapters[i][1]["title"] for i in indexes]
+        part_title = book_name if len(parts) == 1 else f"{book_name} - Part {part_number}"
+
+        fingerprint = json.dumps([[os.path.basename(f), os.path.getsize(f), int(os.path.getmtime(f))] for f in files]
+                                 + [titles, part_title, author, bool(cover_path and os.path.exists(cover_path))])
+        signature = hashlib.sha1(fingerprint.encode("utf-8")).hexdigest()
+        if signatures.get(name) == signature and os.path.exists(path):
+            log(f"Audiobook already up to date: {name}", None)
+            built.append(path)
+            continue
+
+        hours = sum(durations[i] for i in indexes) / 3_600_000
+        log(f"Assembling audiobook {name} ({len(files)} chapters, {hours:.1f} h)...", None)
+        if secondary.build_audiobook(files, titles, path, title=part_title, author=author, cover_path=cover_path,
+                                     album=book_name, durations_ms=[durations[i] for i in indexes]):
+            signatures[name] = signature
+            built.append(path)
+            log(f"Saved audiobook: {path}", done_progress)
+        else:
+            log(f"Failed to assemble audiobook {name}: {getattr(secondary, 'last_error', None) or 'see log'}", None)
+
+    # Remove outputs from a previous split setting (e.g. a single .m4b that's now in parts).
+    stale_pattern = re.compile(re.escape(safe_book_name) + r"( - Part \d+)?\.m4b$")
+    for existing in os.listdir(output_directory):
+        if stale_pattern.fullmatch(existing) and existing not in wanted_names:
+            try:
+                os.remove(os.path.join(output_directory, existing))
+                signatures.pop(existing, None)
+                log(f"Removed outdated audiobook file: {existing}", None)
+            except OSError:
+                pass
+
+    with MANIFEST_LOCK:
+        manifest.setdefault(META_KEY, {})["audiobook_signatures"] = signatures
+        save_manifest(output_directory, manifest)
+    return built
+
+
 def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
-                  enable_tts, log, stopped_early=False, cover_path=None, audio_from_order=None):
+                  enable_tts, log, stopped_early=False, cover_path=None, audio_from_order=None,
+                  audiobook_split_hours=0):
     """Assemble the combined EPUB, or the combined .txt plus (with TTS) the .m4b
-    audiobook. `audio_from_order` leaves chapters before that order out of the audiobook."""
+    audiobook(s). `audio_from_order` leaves chapters before that order out of the audiobook."""
     meta_entry = manifest.get(META_KEY, {})
     done_progress = 1.0 if not stopped_early else None
 
@@ -678,42 +798,80 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
     if not enable_tts:
         return
 
-    ok_entries = sorted(
-        (
-            (entry["order"], entry.get("audio_file"), entry["title"])
-            for key, entry in manifest.items()
-            if key != META_KEY and entry.get("status") == "ok" and entry.get("audio_file")
-            and (audio_from_order is None or entry["order"] >= audio_from_order)
-        ),
-        key=lambda item: item[0],
-    )
-    chapter_mp3s, chapter_titles = [], []
-    for _, audio_filename, title in ok_entries:
-        audio_path = os.path.join(output_directory, audio_filename)
-        if os.path.exists(audio_path):
-            chapter_mp3s.append(audio_path)
-            chapter_titles.append(title)
+    if cover_path is None:
+        cover_file = meta_entry.get("cover_file")
+        candidate = os.path.join(output_directory, cover_file) if cover_file else None
+        cover_path = candidate if candidate and os.path.exists(candidate) else None
+    build_audiobooks(output_directory, safe_book_name, book_name, manifest, log, cover_path=cover_path,
+                     split_hours=audiobook_split_hours, audio_from_order=audio_from_order,
+                     done_progress=done_progress)
 
-    if chapter_mp3s:
-        import secondary
-        audiobook_path = os.path.join(output_directory, f"{safe_book_name}.m4b")
-        log("Assembling combined audiobook...", None)
-        if secondary.build_audiobook(chapter_mp3s, chapter_titles, audiobook_path):
-            log(f"Saved combined audiobook: {audiobook_path}", done_progress)
-        else:
-            log("Failed to assemble combined audiobook.", None)
+
+class _BackgroundNarrator:
+    """Narrates chapters on a worker thread while the main loop keeps
+    downloading, so a book doesn't wait ~1 minute per chapter for audio before
+    fetching the next one. Chapters are narrated in the order submitted."""
+
+    def __init__(self, output_directory, manifest, tts, log, emit, counts, book_name, total, stop_event):
+        import queue
+        self.output_directory, self.manifest, self.tts = output_directory, manifest, tts
+        self.log, self.emit, self.counts = log, emit, counts
+        self.book_name, self.total, self.stop_event = book_name, total, stop_event
+        self.queue = queue.Queue()
+        self.pending = 0
+        self._lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def submit(self, chapter_id, title, number):
+        with self._lock:
+            self.pending += 1
+        self.queue.put((chapter_id, title, number))
+
+    def _run(self):
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            chapter_id, title, number = item
+            try:
+                if self.stop_event and self.stop_event.is_set():
+                    continue  # stopping: leave the rest for the next run
+                result = ensure_chapter_audio(self.output_directory, self.manifest, chapter_id, *self.tts, self.log)
+                if result == "made":
+                    self.counts["audio_made"] += 1
+                    self.emit("chapter_narrated", book=self.book_name, chapter=title, number=number, total=self.total)
+                elif result != "skipped":
+                    self.counts["audio_failed"] += 1
+                    self.emit("audio_failed", book=self.book_name, chapter=title, number=number,
+                              total=self.total, reason=result)
+            except Exception as e:
+                self.log(f"  Audio failed for '{title}': {e}")
+            finally:
+                with self._lock:
+                    self.pending -= 1
+
+    def finish(self):
+        """Wait for every submitted chapter (or until Stop is pressed)."""
+        remaining = self.pending
+        if remaining and not (self.stop_event and self.stop_event.is_set()):
+            self.log(f"Downloads done - waiting for narration of {remaining} chapter(s) to finish...")
+        self.queue.put(None)
+        while self.thread.is_alive():
+            self.thread.join(timeout=0.5)
 
 
 def download_chapters(fiction, output_format="epub", enable_tts=False, status_callback=None,
                        base_output_path=None, stop_event=None,
                        tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
-                       retry_locked=False, event_callback=None):
-    """Download one fiction. Returns True if it finished (every chapter was
-    processed), False if it failed, was stopped, or was cut short.
+                       retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0):
+    """Download one fiction. Returns True if it finished (every requested
+    chapter was processed), False if it failed, was stopped, or was cut short.
 
+    `start_from` / `end_at` (chapter number or chapter URL) limit the range.
     `event_callback(kind, **info)`, if given, receives structured progress
     events for notifications: "book_started", "chapter_saved",
-    "chapter_failed", "audio_failed" and "book_done"."""
+    "chapter_narrated", "chapter_failed", "audio_failed" and "book_done"."""
     def log(message, progress=None):
         if status_callback:
             status_callback(message, progress)
@@ -733,6 +891,7 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
             enable_tts = False  # still download the text; audio can be backfilled later
         else:
             tts_voice, tts_rate, tts_pitch = tts_settings
+    narrate = enable_tts and output_format == "text"
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
@@ -752,8 +911,7 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
         log(f"Error: {describe_http_failure(response)}")
         return
 
-    html_content = response.content
-    soup = BeautifulSoup(html_content, "html.parser")
+    soup = BeautifulSoup(response.content, "html.parser")
 
     chapter_rows = _extract_chapter_tags(soup)
     if chapter_rows is None:
@@ -768,19 +926,24 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
     manifest = load_manifest(output_directory)
 
     # Book-level metadata (author/description/cover) - fetched once and cached.
+    # The cover is kept for every format: EPUBs and audiobooks embed it and the
+    # library shows it.
     meta_entry = manifest.get(META_KEY, {})
     fiction_meta = extract_fiction_metadata(soup)
     if fiction_meta.get("author"):
         meta_entry["author"] = fiction_meta["author"]
     if fiction_meta.get("description"):
         meta_entry["description"] = fiction_meta["description"]
+    meta_entry["url"] = fiction
+    meta_entry["title"] = book_name
 
     cover_path = None
-    if output_format == "epub" and fiction_meta.get("cover_url"):
+    if fiction_meta.get("cover_url"):
         cover_path = _fetch_and_cache_cover(fiction_meta["cover_url"], output_directory, headers, log, meta_entry)
 
-    manifest[META_KEY] = meta_entry
-    save_manifest(output_directory, manifest)
+    with MANIFEST_LOCK:
+        manifest[META_KEY] = meta_entry
+        save_manifest(output_directory, manifest)
 
     cache_dir = os.path.join(output_directory, CACHE_DIRNAME)
     if output_format == "epub":
@@ -802,141 +965,168 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
         elif start_index > 0:
             log(f"Starting from chapter {start_index + 1} of {total_chapters} (skipping {start_index} earlier chapter(s)).")
 
+    end_index = total_chapters - 1
+    if end_at is not None and end_at != "":
+        resolved, matched = resolve_start_index(chapter_rows, end_at, base_url)
+        if not matched:
+            log(f"Warning: could not find a chapter matching '{end_at}' to stop at - going to the latest chapter.")
+        elif resolved < start_index:
+            log(f"Warning: the end chapter ({resolved + 1}) is before the start chapter ({start_index + 1}) - "
+                "going to the latest chapter instead.")
+        else:
+            end_index = resolved
+            if end_index < total_chapters - 1:
+                log(f"Stopping after chapter {end_index + 1}.")
+
     stopped_early = False
     consecutive_failures = 0
     counts = {"saved": 0, "failed": 0, "audio_made": 0, "audio_failed": 0}
-    emit("book_started", book=book_name, total=total_chapters, start=start_index + 1, folder=output_directory)
+    emit("book_started", book=book_name, total=total_chapters, start=start_index + 1, end=end_index + 1,
+         folder=output_directory)
+
+    narrator = None
+    if narrate:
+        narrator = _BackgroundNarrator(output_directory, manifest, (tts_voice, tts_rate, tts_pitch), log, emit,
+                                       counts, book_name, total_chapters, stop_event)
 
     # Map RoyalRoad's numeric chapter ids to existing manifest keys, so a chapter
     # whose link changed (author renamed the fiction/chapter slug) is still
     # recognised as already downloaded instead of being fetched again.
     key_by_number = {}
-    for key in manifest:
-        number = chapter_number_from_href(key) if key != META_KEY else None
-        if number:
-            key_by_number[number] = key
+    with MANIFEST_LOCK:
+        for key in manifest:
+            number = chapter_number_from_href(key) if key != META_KEY else None
+            if number:
+                key_by_number[number] = key
 
-    for index, a_tag in enumerate(chapter_rows):
-        # Check stop signal
-        if stop_event and stop_event.is_set():
-            log("Download stopped by user.", index / total_chapters)
-            stopped_early = True
-            break
+    try:
+        for index, a_tag in enumerate(chapter_rows):
+            # Check stop signal
+            if stop_event and stop_event.is_set():
+                log("Download stopped by user.", index / total_chapters)
+                stopped_early = True
+                break
 
-        if index < start_index:
-            continue
-
-        current_progress = (index + 1) / total_chapters
-
-        chapter_title_raw = a_tag.get_text().strip()
-
-        href_value = a_tag.get("href")
-        if not href_value:
-            continue
-        chapter_id = href_value
-
-        old_key = key_by_number.get(chapter_number_from_href(href_value))
-        if old_key and old_key != chapter_id and old_key in manifest and chapter_id not in manifest:
-            manifest[chapter_id] = manifest.pop(old_key)
-            save_manifest(output_directory, manifest)
-
-        existing_entry = manifest.get(chapter_id)
-        if existing_entry and existing_entry.get("status") == "locked_or_empty":
-            age_days = (time.time() - existing_entry.get("checked_at", 0)) / 86400
-            if not retry_locked and age_days < LOCKED_RECHECK_DAYS:
-                log(f"Skipping '{chapter_title_raw}' (found inaccessible {age_days:.0f} day(s) ago - "
-                    f"patron-only/removed? Re-checked automatically after {LOCKED_RECHECK_DAYS} days)", current_progress)
+            if index < start_index:
                 continue
-            log(f"Re-checking '{chapter_title_raw}' (previously inaccessible)...", current_progress)
+            if index > end_index:
+                break
 
-        chapter_is_new = False
-        # A missing cached/output file falls through and gets re-downloaded
-        if chapter_file_exists(output_directory, cache_dir, output_format, existing_entry):
-            log(f"Skipping '{chapter_title_raw}' (Already downloaded)", current_progress)
-        else:
-            full_chapter_link = base_url + href_value
+            current_progress = (index + 1) / total_chapters
 
-            # Polite random delay between chapter requests (Stop interrupts it)
-            if _sleep(random.uniform(1.0, 2.5), stop_event):
-                continue  # the stop check at the top of the loop handles it
+            chapter_title_raw = a_tag.get_text().strip()
 
-            response, error = fetch_with_retry(full_chapter_link, headers, log, stop_event=stop_event)
-            failure = None
-            if response is None:
-                if error == STOPPED_ERROR:
+            href_value = a_tag.get("href")
+            if not href_value:
+                continue
+            chapter_id = href_value
+
+            old_key = key_by_number.get(chapter_number_from_href(href_value))
+            with MANIFEST_LOCK:
+                if old_key and old_key != chapter_id and old_key in manifest and chapter_id not in manifest:
+                    manifest[chapter_id] = manifest.pop(old_key)
+                    save_manifest(output_directory, manifest)
+                existing_entry = manifest.get(chapter_id)
+
+            if existing_entry and existing_entry.get("status") == "locked_or_empty":
+                age_days = (time.time() - existing_entry.get("checked_at", 0)) / 86400
+                if not retry_locked and age_days < LOCKED_RECHECK_DAYS:
+                    log(f"Skipping '{chapter_title_raw}' (found inaccessible {age_days:.0f} day(s) ago - "
+                        f"patron-only/removed? Re-checked automatically after {LOCKED_RECHECK_DAYS} days)", current_progress)
                     continue
-                failure = error
-            elif response.status_code == 404:
-                log(f"Warning: '{chapter_title_raw}' no longer exists (HTTP 404). Skipping.", current_progress)
-                consecutive_failures = 0
-                continue
-            elif response.status_code != 200:
-                failure = describe_http_failure(response)
+                log(f"Re-checking '{chapter_title_raw}' (previously inaccessible)...", current_progress)
+
+            # A missing cached/output file falls through and gets re-downloaded
+            if chapter_file_exists(output_directory, cache_dir, output_format, existing_entry):
+                log(f"Skipping '{chapter_title_raw}' (Already downloaded)", current_progress)
             else:
-                chapter_soup = BeautifulSoup(response.content, "html.parser")
-                chapter_content_div = chapter_soup.find("div", class_="chapter-content")
-                if not chapter_content_div:
-                    failure = "could not find the chapter text on the page (page structure changed or chapter unavailable)"
+                full_chapter_link = base_url + href_value
 
-            if failure:
-                consecutive_failures += 1
-                counts["failed"] += 1
-                log(f"Error fetching '{chapter_title_raw}': {failure}. Will retry on next run.", current_progress)
-                emit("chapter_failed", book=book_name, chapter=chapter_title_raw, number=index + 1,
-                     total=total_chapters, reason=failure)
-                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                    log(f"Error: {consecutive_failures} chapters in a row failed - stopping this fiction instead of "
-                        "hammering the site. Chapters downloaded so far are kept; run it again later to continue.")
-                    stopped_early = True
-                    break
-                continue
-            consecutive_failures = 0
+                # Polite random delay between chapter requests (Stop interrupts it)
+                if _sleep(random.uniform(1.0, 2.5), stop_event):
+                    continue  # the stop check at the top of the loop handles it
 
-            p_tags = extract_paragraphs(chapter_content_div)
-            plain_text = "\n\n".join(p.get_text() for p in p_tags).strip()
-            has_images = any(p.find("img") for p in p_tags)
+                response, error = fetch_with_retry(full_chapter_link, headers, log, stop_event=stop_event)
+                failure = None
+                if response is None:
+                    if error == STOPPED_ERROR:
+                        continue
+                    failure = error
+                elif response.status_code == 404:
+                    log(f"Warning: '{chapter_title_raw}' no longer exists (HTTP 404). Skipping.", current_progress)
+                    consecutive_failures = 0
+                    continue
+                elif response.status_code != 200:
+                    failure = describe_http_failure(response)
+                else:
+                    chapter_soup = BeautifulSoup(response.content, "html.parser")
+                    chapter_content_div = chapter_soup.find("div", class_="chapter-content")
+                    if not chapter_content_div:
+                        failure = "could not find the chapter text on the page (page structure changed or chapter unavailable)"
 
-            if len(plain_text) < MIN_CHAPTER_CONTENT_LENGTH and not has_images:
-                log(f"Warning: '{chapter_title_raw}' has little/no content (likely patron-only or removed). Skipping.", current_progress)
-                manifest[chapter_id] = {"status": "locked_or_empty", "title": chapter_title_raw, "order": index,
-                                        "checked_at": int(time.time())}
-                save_manifest(output_directory, manifest)
-                continue
+                if failure:
+                    consecutive_failures += 1
+                    counts["failed"] += 1
+                    log(f"Error fetching '{chapter_title_raw}': {failure}. Will retry on next run.", current_progress)
+                    emit("chapter_failed", book=book_name, chapter=chapter_title_raw, number=index + 1,
+                         total=total_chapters, reason=failure)
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        log(f"Error: {consecutive_failures} chapters in a row failed - stopping this fiction instead of "
+                            "hammering the site. Chapters downloaded so far are kept; run it again later to continue.")
+                        stopped_early = True
+                        break
+                    continue
+                consecutive_failures = 0
 
-            save_chapter(output_directory, cache_dir, output_format, manifest, chapter_id, index,
-                         f"{index + 1:04d}", chapter_title_raw, p_tags, log, current_progress)
-            counts["saved"] += 1
-            chapter_is_new = True
+                p_tags = extract_paragraphs(chapter_content_div)
+                plain_text = "\n\n".join(p.get_text() for p in p_tags).strip()
+                has_images = any(p.find("img") for p in p_tags)
 
-        audio_result = "skipped"
-        if output_format == "text" and enable_tts:
-            audio_result = ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch,
-                                                log, current_progress)
-            if audio_result == "made":
-                counts["audio_made"] += 1
-            elif audio_result != "skipped":
-                counts["audio_failed"] += 1
-                emit("audio_failed", book=book_name, chapter=chapter_title_raw, number=index + 1,
-                     total=total_chapters, reason=audio_result)
-        if chapter_is_new or audio_result == "made":
-            emit("chapter_saved", book=book_name, chapter=chapter_title_raw, number=index + 1,
-                 total=total_chapters, with_audio=audio_result == "made")
+                if len(plain_text) < MIN_CHAPTER_CONTENT_LENGTH and not has_images:
+                    log(f"Warning: '{chapter_title_raw}' has little/no content (likely patron-only or removed). Skipping.", current_progress)
+                    with MANIFEST_LOCK:
+                        manifest[chapter_id] = {"status": "locked_or_empty", "title": chapter_title_raw, "order": index,
+                                                "checked_at": int(time.time())}
+                        save_manifest(output_directory, manifest)
+                    continue
 
-    finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
-                  enable_tts, log, stopped_early=stopped_early, cover_path=cover_path)
+                save_chapter(output_directory, cache_dir, output_format, manifest, chapter_id, index,
+                             f"{index + 1:04d}", chapter_title_raw, p_tags, log, current_progress)
+                counts["saved"] += 1
+                emit("chapter_saved", book=book_name, chapter=chapter_title_raw, number=index + 1,
+                     total=total_chapters, narration_pending=bool(narrator))
+
+            # New and older chapters without audio are narrated in the background.
+            if narrator and chapter_needs_audio(output_directory, manifest, chapter_id):
+                narrator.submit(chapter_id, chapter_title_raw, index + 1)
+    finally:
+        if narrator:
+            narrator.finish()
 
     stopped_by_user = bool(stop_event and stop_event.is_set())
+    if stopped_by_user:
+        stopped_early = True
+
+    finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
+                  narrate, log, stopped_early=stopped_early, cover_path=cover_path,
+                  audiobook_split_hours=audiobook_split_hours)
+
+    with MANIFEST_LOCK:
+        downloaded = sum(1 for k, e in manifest.items() if k != META_KEY and e.get("status") == "ok")
+        cover_file = manifest.get(META_KEY, {}).get("cover_file")
     if not stopped_early:
         log("All chapters processed.", 1.0)
     emit("book_done", book=book_name, folder=output_directory, finished=not stopped_early,
-         stopped_by_user=stopped_by_user, **counts)
+         stopped_by_user=stopped_by_user, total_chapters=total_chapters, downloaded=downloaded,
+         cover=os.path.join(output_directory, cover_file) if cover_file else None,
+         author=meta_entry.get("author"), **counts)
     return not stopped_early
 
 
 def download_queue(urls, output_format="epub", enable_tts=False, status_callback=None,
                     base_output_path=None, stop_event=None,
                     tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
-                    retry_locked=False, event_callback=None):
+                    retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0):
     """Download a list of fictions sequentially, prefixing log lines with queue position.
 
     Events (see download_chapters) are passed through with `position`/`queue_total`
@@ -991,6 +1181,8 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
                 ffmpeg_dir=ffmpeg_dir,
                 retry_locked=retry_locked,
                 event_callback=tracking_event if event_callback else None,
+                end_at=end_at,
+                audiobook_split_hours=audiobook_split_hours,
             )
         except Exception as e:
             ok = False
@@ -1041,6 +1233,10 @@ if __name__ == "__main__":
     parser.add_argument("--pitch", default=None, help="Speech pitch adjustment, e.g. +5Hz or -10Hz.")
     parser.add_argument("--ffmpeg-dir", default=None,
                          help="Folder containing ffmpeg/ffprobe, if they aren't on your PATH.")
+    parser.add_argument("--end-chapter", default=None, metavar="N_OR_URL",
+                         help="Stop after this chapter (1-based number or chapter URL). Default: the latest chapter.")
+    parser.add_argument("--split-hours", type=float, default=0,
+                         help="Split the audiobook into parts of at most this many hours (default: one file).")
     parser.add_argument("--start-chapter", default=None, metavar="N_OR_URL",
                          help="Start from this chapter instead of a full download: a 1-based chapter "
                               "number, or a specific chapter URL (only meaningful for a single fiction).")
@@ -1095,6 +1291,8 @@ if __name__ == "__main__":
             tts_rate=args.rate,
             tts_pitch=args.pitch,
             start_from=args.start_chapter,
+            end_at=args.end_chapter,
+            audiobook_split_hours=args.split_hours,
             ffmpeg_dir=args.ffmpeg_dir,
             retry_locked=args.retry_locked,
         )

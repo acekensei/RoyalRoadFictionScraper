@@ -175,15 +175,22 @@ class Notifier:
         pos, total = info.get("position"), info.get("queue_total")
         return f"{book} ({pos}/{total})" if pos and total and total > 1 else book
 
-    def _on_chapter_saved(self, **info):
+    def _chapter_finished(self, info, what):
         now = time.monotonic()
         if self._on("sound_chapter") and now - self._last_chapter_sound >= self.CHAPTER_SOUND_MIN_GAP:
             self._last_chapter_sound = now
             play_sound("chapter")
         if self._on("toast_chapter"):
-            extra = " (with audio)" if info.get("with_audio") else ""
-            show_toast(f"Chapter {info.get('number')}/{info.get('total')} saved{extra}",
+            show_toast(f"Chapter {info.get('number')}/{info.get('total')} {what}",
                        f"{info.get('chapter')}\n{self._book_label(info)}")
+
+    def _on_chapter_saved(self, **info):
+        # With narration on, a chapter counts as finished once its audio is done.
+        if not info.get("narration_pending"):
+            self._chapter_finished(info, "saved")
+
+    def _on_chapter_narrated(self, **info):
+        self._chapter_finished(info, "narrated")
 
     def _failure(self, title, message):
         if self._on("sound_failure"):

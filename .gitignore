@@ -31,3 +31,8 @@ patreon_schedule.json.tmp
 patreon_schedule.log*
 .task_*.xml
 Patreon Downloads/
+
+# Scheduled library check log and the "download running" marker
+library_schedule.log*
+.download_running
+.task_library.xml

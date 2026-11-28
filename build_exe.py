@@ -56,6 +56,7 @@ def main():
         "--noconfirm",
         "--collect-data", "customtkinter",
         "--collect-all", "curl_cffi",  # native libcurl-impersonate used for RoyalRoad and Patreon (Cloudflare)
+        "--hidden-import", "pystray._win32",  # tray backend is chosen at runtime, invisible to PyInstaller
     ]
     if os.path.exists(ICON_PNG):
         args += ["--add-data", f"{ICON_PNG}{os.pathsep}."]
