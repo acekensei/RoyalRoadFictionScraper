@@ -393,11 +393,34 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
     base_name = safe_filename(raw_base_name)
     output_filename = os.path.join(target_dir, f"{base_name}.mp3")
 
-    # Remove chunk files orphaned by earlier failed/interrupted attempts - their
-    # names are random per attempt, so they'd never be reused or cleaned up.
+    # Chunks left by an earlier attempt (e.g. narration worked but joining
+    # failed). Reuse them if they form exactly one complete set for this text;
+    # otherwise they're partial/mixed leftovers, so delete them and start over.
     import glob
+    import re
     orphan_pattern = os.path.join(glob.escape(target_dir), f"{glob.escape(base_name)}_????????_chunk_*.mp3")
-    cleanup_files(glob.glob(orphan_pattern))
+    leftovers = glob.glob(orphan_pattern)
+    if leftovers:
+        by_number = {}
+        for path in leftovers:
+            match = re.search(r"_chunk_(\d+)\.mp3$", path)
+            if match and os.path.getsize(path) > 0:
+                by_number.setdefault(int(match.group(1)), []).append(path)
+        complete = (sorted(by_number) == list(range(1, len(chunks) + 1))
+                    and all(len(paths) == 1 for paths in by_number.values()))
+        if complete:
+            print(f"Reusing {len(chunks)} audio chunks from an earlier attempt for {base_name}.")
+            ordered_files = [by_number[i][0] for i in range(1, len(chunks) + 1)]
+            try:
+                reused = concatenate_audio(ordered_files, output_filename)
+            except Exception as e:
+                print(f"Reusing earlier chunks failed: {e}")
+                reused = False
+            if reused:
+                cleanup_files(ordered_files)
+                return output_filename
+            # Joining failed even with good chunks - fall through and regenerate.
+        cleanup_files(glob.glob(orphan_pattern))
 
     tasks = []
     chunk_files_map = {}
