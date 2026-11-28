@@ -497,7 +497,10 @@ def cleanup_files(files):
 def safe_filename(name):
     return "".join([c for c in name if c.isalpha() or c.isdigit() or c in (' ', '-', '_')]).rstrip()
 
-async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+0%", pitch="+0Hz"):
+STOPPED_REASON = "stopped by user"
+
+
+async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+0%", pitch="+0Hz", stop_event=None):
     print(f"Processing: {file_path}")
     with open(file_path, "r", encoding="utf-8") as file:
         user_text = file.read()
@@ -557,7 +560,20 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
         chunk_files_map[idx] = file_name
         tasks.append(run_with_retries(chunk, file_name, semaphore, voice, rate, pitch))
 
-    results = await asyncio.gather(*tasks)
+    narration = asyncio.gather(*tasks)
+    # Stop cancels narration mid-chapter instead of waiting minutes for it to finish.
+    while stop_event is not None and not narration.done():
+        if stop_event.is_set():
+            narration.cancel()
+            try:
+                await narration
+            except asyncio.CancelledError:
+                pass
+            cleanup_files(list(chunk_files_map.values()))  # a partial set is useless
+            _set_error(STOPPED_REASON)
+            return None
+        await asyncio.wait({narration}, timeout=0.25)
+    results = await narration
 
     if not all(results):
         print(f"Error: Some chunks failed to download for {base_name}. Aborting concatenation.")
@@ -601,12 +617,13 @@ if __name__ == "__main__":
         print("No files selected.")
 
 
-def convert_text_file_to_audio(file_path, voice=DEFAULT_VOICE, rate="+0%", pitch="+0Hz"):
+def convert_text_file_to_audio(file_path, voice=DEFAULT_VOICE, rate="+0%", pitch="+0Hz", stop_event=None):
     """
     Wrapper function to convert a single text file to audio.
     This handles the asyncio loop and semaphore creation internally.
-    Returns the path to the generated MP3, or None on failure.
+    Returns the path to the generated MP3, or None on failure (or when
+    `stop_event` is set mid-way; last_error is then STOPPED_REASON).
     """
     _set_error(None)
     semaphore = asyncio.Semaphore(TTS_CONCURRENCY)
-    return asyncio.run(process_single_file(file_path, semaphore, voice, rate, pitch))
+    return asyncio.run(process_single_file(file_path, semaphore, voice, rate, pitch, stop_event=stop_event))

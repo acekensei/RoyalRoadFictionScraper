@@ -1449,7 +1449,8 @@ class App(ctk.CTk):
     def stop_download(self):
         if not self._running:
             return
-        self.log("Stopping... (finishing the current step - audio generation can take a moment)")
+        self.log("Stopping... (cancelling downloads and narration - this takes a few seconds; "
+                 "anything unfinished is picked up next run)")
         self.stop_event.set()
         self.stop_button.configure(state="disabled")
         self.status_title.configure(text="Stopping...")

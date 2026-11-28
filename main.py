@@ -638,12 +638,17 @@ def chapter_needs_audio(output_directory, manifest, chapter_id):
     return not (audio_filename and os.path.exists(os.path.join(output_directory, audio_filename)))
 
 
-def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch, log, progress=None):
+AUDIO_STOPPED = "stopped"
+
+
+def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_rate, tts_pitch, log, progress=None,
+                         stop_event=None):
     """Generate narration for a downloaded chapter if it doesn't have any yet -
     independent of whether the text was just downloaded or already existed from
     an earlier run, so enabling TTS later still backfills older chapters.
 
-    Returns "made", "skipped" (nothing to do), or the failure reason."""
+    Returns "made", "skipped" (nothing to do), AUDIO_STOPPED (Stop was pressed
+    mid-way - not a failure), or the failure reason."""
     if not chapter_needs_audio(output_directory, manifest, chapter_id):
         return "skipped"
     with MANIFEST_LOCK:
@@ -653,7 +658,11 @@ def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_
     try:
         import secondary
         txt_path = os.path.join(output_directory, entry["file"])
-        mp3_path = secondary.convert_text_file_to_audio(txt_path, voice=tts_voice, rate=tts_rate, pitch=tts_pitch)
+        mp3_path = secondary.convert_text_file_to_audio(txt_path, voice=tts_voice, rate=tts_rate, pitch=tts_pitch,
+                                                        stop_event=stop_event)
+        if not mp3_path and stop_event is not None and stop_event.is_set():
+            log(f"  narration of '{entry.get('title', '')}' stopped - it'll be redone next run", progress)
+            return AUDIO_STOPPED
         if mp3_path:
             duration_ms = secondary._probe_duration_ms(mp3_path)
             with MANIFEST_LOCK:
@@ -694,11 +703,11 @@ def _split_into_parts(durations_ms, split_hours):
 AUDIOBOOK_CACHE_DIRNAME = ".audiobook_cache"
 
 
-def _ensure_aac_cache(output_directory, manifest, chapters, log):
+def _ensure_aac_cache(output_directory, manifest, chapters, log, stop_event=None):
     """Make sure each chapter has an up-to-date AAC copy in .audiobook_cache
     (re-made only when its MP3 changed), converting missing ones in parallel.
     Returns {manifest key: (aac path, duration ms)}; chapters whose conversion
-    failed are left out."""
+    failed (or was skipped because Stop was pressed) are left out."""
     import secondary
     from concurrent.futures import ThreadPoolExecutor
 
@@ -721,6 +730,8 @@ def _ensure_aac_cache(output_directory, manifest, chapters, log):
 
         def convert(item):
             key, mp3, aac, source_sig = item
+            if stop_event is not None and stop_event.is_set():
+                return key, None, None, None  # stopping: finish the rest next time
             if not secondary.encode_chapter_aac(mp3, aac):
                 return key, None, None, secondary.last_error
             return key, aac, secondary._probe_duration_ms(aac), source_sig
@@ -734,7 +745,7 @@ def _ensure_aac_cache(output_directory, manifest, chapters, log):
                     if key in manifest:
                         manifest[key]["aac_sig"] = sig_or_error
                         manifest[key]["aac_ms"] = ms
-                else:
+                elif sig_or_error is not None:  # None = skipped because of Stop
                     log(f"  Couldn't prepare a chapter for the audiobook: {sig_or_error}", None)
             save_manifest(output_directory, manifest)
     return ready
@@ -755,7 +766,7 @@ def _prune_aac_cache(output_directory, chapters):
 
 
 def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log, cover_path=None,
-                     split_hours=0, audio_from_order=None, done_progress=None):
+                     split_hours=0, audio_from_order=None, done_progress=None, stop_event=None):
     """(Re)build the .m4b audiobook(s) from the chapters' MP3s: embedded title,
     author and cover, chapter markers, optionally split into parts of at most
     `split_hours`. A part whose chapters haven't changed since it was last
@@ -816,7 +827,12 @@ def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log,
     cached = {}
     if plans:
         needed = [chapters[i] for plan in plans for i in plan[2]]
-        cached = _ensure_aac_cache(output_directory, manifest, needed, log)
+        cached = _ensure_aac_cache(output_directory, manifest, needed, log, stop_event=stop_event)
+        if stop_event is not None and stop_event.is_set():
+            # Don't fall back to a slow full re-encode while stopping; the
+            # chapters prepared so far are kept and the rest happen next run.
+            log("Stopped - the audiobook will be updated on the next run.", None)
+            return built
 
     for name, path, indexes, files, titles, part_title, signature in plans:
         keys = [chapters[i][0] for i in indexes]
@@ -859,7 +875,7 @@ def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log,
 
 def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
                   enable_tts, log, stopped_early=False, cover_path=None, audio_from_order=None,
-                  audiobook_split_hours=0):
+                  audiobook_split_hours=0, stop_event=None):
     """Assemble the combined EPUB, or the combined .txt plus (with TTS) the .m4b
     audiobook(s). `audio_from_order` leaves chapters before that order out of the audiobook."""
     meta_entry = manifest.get(META_KEY, {})
@@ -882,6 +898,9 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
 
     if not enable_tts:
         return
+    if stop_event is not None and stop_event.is_set():
+        log("Stopped - the audiobook will be updated on the next run.", None)
+        return
 
     if cover_path is None:
         cover_file = meta_entry.get("cover_file")
@@ -889,7 +908,7 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
         cover_path = candidate if candidate and os.path.exists(candidate) else None
     build_audiobooks(output_directory, safe_book_name, book_name, manifest, log, cover_path=cover_path,
                      split_hours=audiobook_split_hours, audio_from_order=audio_from_order,
-                     done_progress=done_progress)
+                     done_progress=done_progress, stop_event=stop_event)
 
 
 NARRATION_WORKERS = 2          # chapters narrated at the same time
@@ -944,7 +963,8 @@ class _BackgroundNarrator:
     def _narrate(self, chapter_id, title, number, retried):
         self._acquire_slot()
         try:
-            result = ensure_chapter_audio(self.output_directory, self.manifest, chapter_id, *self.tts, self.log)
+            result = ensure_chapter_audio(self.output_directory, self.manifest, chapter_id, *self.tts, self.log,
+                                          stop_event=self.stop_event)
         finally:
             self._release_slot()
 
@@ -952,7 +972,7 @@ class _BackgroundNarrator:
             with self._lock:
                 self.counts["audio_made"] += 1
             self.emit("chapter_narrated", book=self.book_name, chapter=title, number=number, total=self.total)
-        elif result != "skipped":
+        elif result not in ("skipped", AUDIO_STOPPED):  # stopping isn't a failure
             if _is_rate_limited(result) and not retried:
                 with self._slots:
                     lowered = self._limit > 1
@@ -1246,7 +1266,7 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
 
     finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
                   narrate, log, stopped_early=stopped_early, cover_path=cover_path,
-                  audiobook_split_hours=audiobook_split_hours)
+                  audiobook_split_hours=audiobook_split_hours, stop_event=stop_event)
 
     with MANIFEST_LOCK:
         downloaded = sum(1 for k, e in manifest.items() if k != META_KEY and e.get("status") == "ok")
@@ -1290,9 +1310,12 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
             else:
                 print(f"{prefix}{message}")
 
-        def queue_event(kind, i=i, total=total, url=url, **info):
+        # Bind the loop values as keyword-only args with names that can't collide with
+        # event fields: events carry their own "total" (chapters), and a parameter
+        # named "total" used to swallow it ("Book 1 of 63 · None chapters").
+        def queue_event(kind, *, _position=i + 1, _queue_total=total, _url=url, **info):
             if event_callback:
-                event_callback(kind, position=i + 1, queue_total=total, url=url, **info)
+                event_callback(kind, position=_position, queue_total=_queue_total, url=_url, **info)
 
         book_seen = []
 
