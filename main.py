@@ -4,9 +4,20 @@ import json
 import html
 import time
 import random
+import threading
+from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
 from ebooklib import epub
+
+# RoyalRoad sits behind Cloudflare, which rejects plain `requests` calls based on
+# their TLS fingerprint (HTTP 403 "Just a moment..."). curl_cffi presents a real
+# Chrome fingerprint, the same approach patreon.py uses. Plain requests remains
+# a fallback for environments where curl_cffi isn't installed.
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
 
 base_url = "https://www.royalroad.com"
 OUTPUT_FORMAT = "text"  # Options: "epub", "text"
@@ -20,46 +31,153 @@ MANIFEST_FILENAME = ".manifest.json"
 CACHE_DIRNAME = ".chapter_cache"
 META_KEY = "__meta__"  # reserved manifest key for book-level metadata (not a chapter)
 
+LOCKED_RECHECK_DAYS = 3  # re-check chapters marked inaccessible after this long
+MAX_CONSECUTIVE_FAILURES = 3  # give up on a fiction after this many chapter fetches fail in a row
+BOOK_NAME_MAX_LENGTH = 120
+CHAPTER_NAME_MAX_LENGTH = 80
+
+_WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
+
 # fiction = input("Enter RoyalRoad URL: ")
 
-def sanitize_filename(name):
+def sanitize_filename(name, max_length=BOOK_NAME_MAX_LENGTH, fallback="Untitled"):
+    """Make `name` safe as a single Windows/macOS/Linux file or folder name:
+    no path separators or reserved characters, no trailing dots/spaces, not a
+    reserved device name (CON, NUL, ...), and capped in length so deep paths
+    stay under Windows' 260-character limit."""
+    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '', str(name or ""))
+    name = re.sub(r"\s+", " ", name).strip().rstrip(". ")
+    if len(name) > max_length:
+        name = name[:max_length].rstrip(". ")
+    if not name:
+        name = fallback
+    if name.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES:
+        name = "_" + name
+    return name
+
+
+def _legacy_sanitize_filename(name):
+    """The old sanitizer, kept only so existing download folders are still found."""
     return re.sub(r'[:*?"<>|]', '', name)
 
 
 def load_manifest(output_directory):
     manifest_path = os.path.join(output_directory, MANIFEST_FILENAME)
-    if os.path.exists(manifest_path):
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return {}
+    if not os.path.exists(manifest_path):
+        return {}
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        pass
+    # Unreadable (e.g. truncated by a crash in an older version). Keep a copy
+    # instead of silently overwriting it, then start fresh.
+    try:
+        os.replace(manifest_path, manifest_path + f".corrupt-{int(time.time())}")
+    except OSError:
+        pass
     return {}
+
+
+def _atomic_write_text(path, text):
+    """Write to a temp file then swap it in, so a crash or power cut mid-write
+    can never leave a half-written file behind."""
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return
+        except PermissionError:
+            # Windows: antivirus/indexer may briefly hold the target open.
+            if attempt == 4:
+                raise
+            time.sleep(0.2 * (attempt + 1))
 
 
 def save_manifest(output_directory, manifest):
     manifest_path = os.path.join(output_directory, MANIFEST_FILENAME)
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
 
 
-def fetch_with_retry(url, headers, log, max_retries=MAX_RETRIES, timeout=REQUEST_TIMEOUT):
+def _sleep(seconds, stop_event=None):
+    """Sleep that wakes up immediately when the user presses Stop.
+    Returns True if it was interrupted by the stop event."""
+    if stop_event is None:
+        time.sleep(seconds)
+        return False
+    return stop_event.wait(seconds)
+
+
+_thread_local = threading.local()
+
+# Exceptions meaning the request itself failed (DNS, timeout, connection reset...).
+_NETWORK_ERRORS = (requests.RequestException,)
+if cffi_requests is not None:
+    try:
+        from curl_cffi.requests.errors import RequestsError as _CffiRequestsError
+        _NETWORK_ERRORS += (_CffiRequestsError,)
+    except ImportError:
+        pass
+    try:
+        from curl_cffi import CurlError as _CurlError
+        _NETWORK_ERRORS += (_CurlError,)
+    except ImportError:
+        pass
+
+
+def _get_session():
+    """One HTTP session per thread (curl sessions aren't thread-safe; the GUI
+    fetches from background threads), reused so cookies and connections persist
+    across chapter requests."""
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        if cffi_requests is not None:
+            session = cffi_requests.Session(impersonate="chrome")
+        else:
+            session = requests.Session()
+        _thread_local.session = session
+    return session
+
+
+def _http_get(url, headers, timeout):
+    if cffi_requests is not None:
+        # curl_cffi sends Chrome's own matching headers; a hardcoded User-Agent
+        # that disagrees with the TLS fingerprint would look suspicious.
+        extra = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
+        return _get_session().get(url, headers=extra or None, timeout=timeout)
+    return _get_session().get(url, headers=headers, timeout=timeout)
+
+
+STOPPED_ERROR = "Stopped by user"
+
+
+def fetch_with_retry(url, headers, log, max_retries=MAX_RETRIES, timeout=REQUEST_TIMEOUT, stop_event=None):
     """GET a URL with a timeout, retrying on network errors and transient HTTP statuses.
 
-    Returns (response, error_message). response is None if every attempt failed;
-    otherwise it's the last response received (which may still be a non-200,
-    non-retryable status like 404 that the caller should handle).
+    Returns (response, error_message). response is None if every attempt failed
+    (or the stop event fired - error is then STOPPED_ERROR); otherwise it's the
+    last response received (which may still be a non-200, non-retryable status
+    like 404 that the caller should handle).
     """
     last_error = None
     for attempt in range(1, max_retries + 1):
+        if stop_event is not None and stop_event.is_set():
+            return None, STOPPED_ERROR
         try:
-            response = requests.get(url, headers=headers, timeout=timeout)
-        except requests.RequestException as e:
-            last_error = str(e)
+            response = _http_get(url, headers, timeout)
+        except _NETWORK_ERRORS as e:
+            last_error = str(e) or e.__class__.__name__
             if attempt < max_retries:
                 delay = RETRY_BACKOFF_BASE ** attempt
                 log(f"  Network error ({last_error}). Retrying in {delay}s... (attempt {attempt}/{max_retries})")
-                time.sleep(delay)
+                if _sleep(delay, stop_event):
+                    return None, STOPPED_ERROR
                 continue
             return None, last_error
 
@@ -73,13 +191,14 @@ def fetch_with_retry(url, headers, log, max_retries=MAX_RETRIES, timeout=REQUEST
                 delay = None
                 if retry_after:
                     try:
-                        delay = float(retry_after)
+                        delay = min(float(retry_after), 120)
                     except ValueError:
                         delay = None
                 if delay is None:
                     delay = RETRY_BACKOFF_BASE ** attempt
                 log(f"  Got {last_error}. Retrying in {delay:.0f}s... (attempt {attempt}/{max_retries})")
-                time.sleep(delay)
+                if _sleep(delay, stop_event):
+                    return None, STOPPED_ERROR
                 continue
             return None, last_error
 
@@ -87,6 +206,56 @@ def fetch_with_retry(url, headers, log, max_retries=MAX_RETRIES, timeout=REQUEST
         return response, None
 
     return None, last_error
+
+
+def describe_http_failure(response):
+    """A human-readable explanation for a non-200 fiction-page response."""
+    if response.status_code == 404:
+        return "Fiction not found (HTTP 404). It may have been removed, or the URL is wrong."
+    if response.status_code in (403, 503):
+        server = (response.headers.get("server") or "").lower()
+        if "cloudflare" in server or "Just a moment" in response.text[:2000]:
+            hint = ("Install curl_cffi ('pip install -r requirements.txt') and try again."
+                    if cffi_requests is None else
+                    "Wait a few minutes and try again; if it persists, run 'pip install -U curl_cffi'.")
+            return ("RoyalRoad's Cloudflare protection rejected the request (HTTP "
+                    f"{response.status_code}). {hint}")
+    return f"Error accessing URL: HTTP {response.status_code}"
+
+
+FICTION_PATH_RE = re.compile(r"^/fiction/(\d+)(?:/([^/?#]+))?")
+
+
+def normalize_fiction_url(url):
+    """Turn whatever the user pasted into a canonical RoyalRoad fiction URL.
+
+    Accepts a missing scheme ("royalroad.com/fiction/123"), no "www", stray
+    whitespace/quotes/<>, query strings, a bare fiction id, and chapter URLs
+    (mapped to their fiction). Raises ValueError with a readable message if it
+    isn't a RoyalRoad fiction URL at all."""
+    original = (url or "").strip()
+    text = original.strip("<>\"'").strip()
+    if not text:
+        raise ValueError("No URL given. Paste a RoyalRoad fiction URL first.")
+    if text.isdigit():
+        return f"{base_url}/fiction/{text}"
+    if "://" not in text:
+        text = "https://" + text.lstrip("/")
+
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").lower()
+    if host not in ("royalroad.com", "www.royalroad.com"):
+        raise ValueError(f"'{original}' isn't a RoyalRoad URL (expected royalroad.com/fiction/...).")
+
+    match = FICTION_PATH_RE.match(parsed.path)
+    if not match:
+        raise ValueError(f"'{original}' isn't a fiction page. Use a link like "
+                         "https://www.royalroad.com/fiction/12345/story-name")
+
+    fiction_id, slug = match.groups()
+    if slug and slug != "chapter":
+        return f"{base_url}/fiction/{fiction_id}/{slug}"
+    return f"{base_url}/fiction/{fiction_id}"
 
 
 def _extract_chapter_tags(soup):
@@ -104,6 +273,54 @@ def _extract_chapter_tags(soup):
     return tags
 
 
+_BLOCK_TAGS = ["p", "div", "blockquote", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "hr", "pre", "table"]
+_CHAPTER_NUM_RE = re.compile(r"/chapter/(\d+)")
+
+
+def chapter_number_from_href(href):
+    """RoyalRoad's numeric chapter id from a chapter link, which (unlike the
+    slug parts of the link) never changes when an author renames things."""
+    match = _CHAPTER_NUM_RE.search(href or "")
+    return match.group(1) if match else None
+
+
+def extract_paragraphs(content_div):
+    """Return the chapter's paragraphs as <p> tags (keeping inline formatting
+    like bold/italics where possible).
+
+    Most chapters wrap every paragraph in <p>, but some authors' text sits in
+    <div>s or is separated only by <br>. If <p> tags don't account for nearly
+    all of the text, the content is re-split on block elements and line breaks
+    instead, so no text is silently dropped."""
+    for junk in content_div.find_all(["script", "style", "noscript"]):
+        junk.decompose()
+
+    # Only innermost <p>s, so nested ones aren't counted twice.
+    p_tags = [p for p in content_div.find_all("p")
+              if not p.find("p") and (p.get_text(strip=True) or p.find("img"))]
+    p_text_len = sum(len(p.get_text(strip=True)) for p in p_tags)
+    total_text_len = len(content_div.get_text(strip=True))
+    if p_tags and p_text_len >= 0.9 * total_text_len:
+        return p_tags
+
+    # Fallback: turn line breaks/block boundaries into newlines and split on them.
+    soup = BeautifulSoup("", "html.parser")
+    for br in content_div.find_all("br"):
+        br.replace_with("\n")
+    for block in content_div.find_all(_BLOCK_TAGS):
+        block.insert_before("\n")
+        block.insert_after("\n")
+
+    paragraphs = []
+    for line in content_div.get_text().split("\n"):
+        line = line.strip()
+        if line:
+            p = soup.new_tag("p")
+            p.string = line
+            paragraphs.append(p)
+    return paragraphs
+
+
 def fetch_chapter_list(fiction_url, headers=None, log=None):
     """Fetch just a fiction's chapter list (title + URL), without downloading any
     chapter content. Used to let a caller (e.g. the GUI) offer a chapter picker
@@ -115,16 +332,23 @@ def fetch_chapter_list(fiction_url, headers=None, log=None):
     if log is None:
         log = lambda *args, **kwargs: None
 
+    try:
+        fiction_url = normalize_fiction_url(fiction_url)
+    except ValueError as e:
+        raise RuntimeError(str(e))
+
     response, error = fetch_with_retry(fiction_url, headers, log)
     if response is None:
         raise RuntimeError(f"Connection error: {error}")
     if response.status_code != 200:
-        raise RuntimeError(f"Error accessing URL: HTTP {response.status_code}")
+        raise RuntimeError(describe_http_failure(response))
 
     soup = BeautifulSoup(response.content, "html.parser")
     chapter_tags = _extract_chapter_tags(soup)
     if chapter_tags is None:
-        raise RuntimeError("Could not find chapter table. Check if the URL is correct.")
+        raise RuntimeError("Could not find the chapter list on that page. Check that the URL is a fiction's main page.")
+    if not chapter_tags:
+        raise RuntimeError("This fiction has no chapters listed.")
 
     return [
         {"index": i, "title": a_tag.get_text().strip(), "href": a_tag.get("href")}
@@ -347,11 +571,18 @@ def prepare_tts(log, tts_voice=None, tts_rate=None, tts_pitch=None, ffmpeg_dir=N
 
 def prepare_book_directory(book_name, base_output_path=None):
     """Return (safe_book_name, output_directory), creating the directory."""
+    base = base_output_path or ""
     safe_book_name = sanitize_filename(book_name)
-    if base_output_path:
-        output_directory = os.path.join(base_output_path, safe_book_name)
-    else:
-        output_directory = safe_book_name
+
+    # Folders made by older versions used a looser sanitizer; keep using one if
+    # it already exists (and is a single, plain folder) so nothing re-downloads.
+    legacy_name = _legacy_sanitize_filename(book_name)
+    if (legacy_name != safe_book_name and legacy_name and not re.search(r"[/\\]", legacy_name)
+            and legacy_name == legacy_name.rstrip(". ")
+            and os.path.isdir(os.path.join(base, legacy_name))):
+        safe_book_name = legacy_name
+
+    output_directory = os.path.join(base, safe_book_name) if base else safe_book_name
     os.makedirs(output_directory, exist_ok=True)
     return safe_book_name, output_directory
 
@@ -368,7 +599,10 @@ def save_chapter(output_directory, cache_dir, output_format, manifest, chapter_i
                  file_prefix, chapter_title_raw, p_tags, log, progress=None):
     """Write one chapter's paragraphs as a .txt file (text mode) or an HTML
     fragment in the cache (epub mode), and record it in the manifest."""
-    chapter_title = sanitize_filename(chapter_title_raw.replace(" ", "_").replace("/", "-"))
+    chapter_title = sanitize_filename(
+        chapter_title_raw.replace("/", "-").replace("\\", "-"),
+        max_length=CHAPTER_NAME_MAX_LENGTH, fallback="Chapter",
+    ).replace(" ", "_")
 
     if output_format == "text":
         plain_text = "\n\n".join(p.get_text() for p in p_tags).strip()
@@ -466,7 +700,10 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
 
 def download_chapters(fiction, output_format="epub", enable_tts=False, status_callback=None,
                        base_output_path=None, stop_event=None,
-                       tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None):
+                       tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
+                       retry_locked=False):
+    """Download one fiction. Returns True if it finished (every chapter was
+    processed), False if it failed, was stopped, or was cut short."""
     def log(message, progress=None):
         if status_callback:
             status_callback(message, progress)
@@ -483,12 +720,18 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
     }
 
-    response, error = fetch_with_retry(fiction, headers, log)
+    try:
+        fiction = normalize_fiction_url(fiction)
+    except ValueError as e:
+        log(f"Error: {e}")
+        return
+
+    response, error = fetch_with_retry(fiction, headers, log, stop_event=stop_event)
     if response is None:
-        log(f"Connection error: {error}")
+        log("Download stopped by user." if error == STOPPED_ERROR else f"Connection error: {error}")
         return
     if response.status_code != 200:
-        log(f"Error accessing URL: {response.status_code}")
+        log(f"Error: {describe_http_failure(response)}")
         return
 
     html_content = response.content
@@ -542,6 +785,16 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
             log(f"Starting from chapter {start_index + 1} of {total_chapters} (skipping {start_index} earlier chapter(s)).")
 
     stopped_early = False
+    consecutive_failures = 0
+
+    # Map RoyalRoad's numeric chapter ids to existing manifest keys, so a chapter
+    # whose link changed (author renamed the fiction/chapter slug) is still
+    # recognised as already downloaded instead of being fetched again.
+    key_by_number = {}
+    for key in manifest:
+        number = chapter_number_from_href(key) if key != META_KEY else None
+        if number:
+            key_by_number[number] = key
 
     for index, a_tag in enumerate(chapter_rows):
         # Check stop signal
@@ -558,12 +811,23 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
         chapter_title_raw = a_tag.get_text().strip()
 
         href_value = a_tag.get("href")
-        chapter_id = href_value  # stable identity independent of title edits
+        if not href_value:
+            continue
+        chapter_id = href_value
+
+        old_key = key_by_number.get(chapter_number_from_href(href_value))
+        if old_key and old_key != chapter_id and old_key in manifest and chapter_id not in manifest:
+            manifest[chapter_id] = manifest.pop(old_key)
+            save_manifest(output_directory, manifest)
 
         existing_entry = manifest.get(chapter_id)
         if existing_entry and existing_entry.get("status") == "locked_or_empty":
-            log(f"Skipping '{chapter_title_raw}' (previously found inaccessible - patron-only/removed?)", current_progress)
-            continue
+            age_days = (time.time() - existing_entry.get("checked_at", 0)) / 86400
+            if not retry_locked and age_days < LOCKED_RECHECK_DAYS:
+                log(f"Skipping '{chapter_title_raw}' (found inaccessible {age_days:.0f} day(s) ago - "
+                    f"patron-only/removed? Re-checked automatically after {LOCKED_RECHECK_DAYS} days)", current_progress)
+                continue
+            log(f"Re-checking '{chapter_title_raw}' (previously inaccessible)...", current_progress)
 
         # A missing cached/output file falls through and gets re-downloaded
         if chapter_file_exists(output_directory, cache_dir, output_format, existing_entry):
@@ -571,31 +835,47 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
         else:
             full_chapter_link = base_url + href_value
 
-            # Fetch the chapter content with delay
-            time.sleep(random.uniform(1.0, 2.5))  # Random delay 1-2.5s
+            # Polite random delay between chapter requests (Stop interrupts it)
+            if _sleep(random.uniform(1.0, 2.5), stop_event):
+                continue  # the stop check at the top of the loop handles it
 
-            response, error = fetch_with_retry(full_chapter_link, headers, log)
+            response, error = fetch_with_retry(full_chapter_link, headers, log, stop_event=stop_event)
+            failure = None
             if response is None:
-                log(f"Error fetching '{chapter_title_raw}': {error}. Will retry on next run.", current_progress)
+                if error == STOPPED_ERROR:
+                    continue
+                failure = error
+            elif response.status_code == 404:
+                log(f"Warning: '{chapter_title_raw}' no longer exists (HTTP 404). Skipping.", current_progress)
+                consecutive_failures = 0
                 continue
-            if response.status_code != 200:
-                log(f"Error fetching '{chapter_title_raw}': HTTP {response.status_code}. Will retry on next run.", current_progress)
+            elif response.status_code != 200:
+                failure = describe_http_failure(response)
+            else:
+                chapter_soup = BeautifulSoup(response.content, "html.parser")
+                chapter_content_div = chapter_soup.find("div", class_="chapter-content")
+                if not chapter_content_div:
+                    failure = "could not find the chapter text on the page (page structure changed or chapter unavailable)"
+
+            if failure:
+                consecutive_failures += 1
+                log(f"Error fetching '{chapter_title_raw}': {failure}. Will retry on next run.", current_progress)
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    log(f"Error: {consecutive_failures} chapters in a row failed - stopping this fiction instead of "
+                        "hammering the site. Chapters downloaded so far are kept; run it again later to continue.")
+                    stopped_early = True
+                    break
                 continue
+            consecutive_failures = 0
 
-            chapter_soup = BeautifulSoup(response.content, "html.parser")
-
-            # Find the chapter content
-            chapter_content_div = chapter_soup.find("div", class_="chapter-content")
-            if not chapter_content_div:
-                log(f"Warning: Could not find content for '{chapter_title_raw}' (page structure changed or chapter unavailable). Will retry on next run.", current_progress)
-                continue
-
-            p_tags = chapter_content_div.find_all("p")
+            p_tags = extract_paragraphs(chapter_content_div)
             plain_text = "\n\n".join(p.get_text() for p in p_tags).strip()
+            has_images = any(p.find("img") for p in p_tags)
 
-            if len(plain_text) < MIN_CHAPTER_CONTENT_LENGTH:
+            if len(plain_text) < MIN_CHAPTER_CONTENT_LENGTH and not has_images:
                 log(f"Warning: '{chapter_title_raw}' has little/no content (likely patron-only or removed). Skipping.", current_progress)
-                manifest[chapter_id] = {"status": "locked_or_empty", "title": chapter_title_raw, "order": index}
+                manifest[chapter_id] = {"status": "locked_or_empty", "title": chapter_title_raw, "order": index,
+                                        "checked_at": int(time.time())}
                 save_manifest(output_directory, manifest)
                 continue
 
@@ -610,41 +890,68 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
 
     if not stopped_early:
         log("All chapters processed.", 1.0)
+    return not stopped_early
 
 
 def download_queue(urls, output_format="epub", enable_tts=False, status_callback=None,
                     base_output_path=None, stop_event=None,
-                    tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None):
+                    tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
+                    retry_locked=False):
     """Download a list of fictions sequentially, prefixing log lines with queue position.
 
     `start_from` (a chapter number or chapter URL) only makes sense for a single
     fiction; if it doesn't match a given fiction's chapters, that fiction is
     simply downloaded in full (see resolve_start_index).
+
+    An unexpected error in one fiction (disk full, permissions, ...) is logged
+    and the queue moves on to the next one instead of aborting everything.
     """
     total = len(urls)
+    failed = []
     for i, url in enumerate(urls):
         if stop_event and stop_event.is_set():
             break
 
         def queue_log(message, progress=None, i=i, total=total):
+            prefix = f"[{i + 1}/{total}] " if total > 1 else ""
             if status_callback:
-                prefix = f"[{i + 1}/{total}] " if total > 1 else ""
                 status_callback(f"{prefix}{message}", progress)
+            else:
+                print(f"{prefix}{message}")
 
         queue_log(f"Starting: {url}")
-        download_chapters(
-            url,
-            output_format=output_format,
-            enable_tts=enable_tts,
-            status_callback=queue_log,
-            base_output_path=base_output_path,
-            stop_event=stop_event,
-            tts_voice=tts_voice,
-            tts_rate=tts_rate,
-            tts_pitch=tts_pitch,
-            start_from=start_from,
-            ffmpeg_dir=ffmpeg_dir,
-        )
+        try:
+            ok = download_chapters(
+                url,
+                output_format=output_format,
+                enable_tts=enable_tts,
+                status_callback=queue_log,
+                base_output_path=base_output_path,
+                stop_event=stop_event,
+                tts_voice=tts_voice,
+                tts_rate=tts_rate,
+                tts_pitch=tts_pitch,
+                start_from=start_from,
+                ffmpeg_dir=ffmpeg_dir,
+                retry_locked=retry_locked,
+            )
+        except Exception as e:
+            ok = False
+            hint = ""
+            if isinstance(e, OSError):
+                hint = " (check that the output folder exists, is writable and the disk isn't full)"
+            queue_log(f"Error: unexpected problem with this fiction: {e.__class__.__name__}: {e}{hint}. "
+                      "Moving on to the next one.")
+        if not ok and not (stop_event and stop_event.is_set()):
+            failed.append(url)
+
+    if total > 1 and failed:
+        message = f"{len(failed)} of {total} fiction(s) didn't finish - see the errors above:\n  " + "\n  ".join(failed)
+        if status_callback:
+            status_callback(message, None)
+        else:
+            print(message)
+    return failed
 
 
 if __name__ == "__main__":
@@ -666,6 +973,9 @@ if __name__ == "__main__":
     parser.add_argument("--start-chapter", default=None, metavar="N_OR_URL",
                          help="Start from this chapter instead of a full download: a 1-based chapter "
                               "number, or a specific chapter URL (only meaningful for a single fiction).")
+    parser.add_argument("--retry-locked", action="store_true",
+                         help="Re-check chapters previously found inaccessible (patron-only/removed) right away, "
+                              f"instead of waiting the automatic {LOCKED_RECHECK_DAYS} days.")
     parser.add_argument("--queue-file", default=None, help="Path to a text file with one fiction URL per line.")
     parser.add_argument("--add-to-library", metavar="URL", help="Add a fiction URL to the tracking library and exit.")
     parser.add_argument("--library-file", default=None, help="Path to the library JSON file (default: library.json).")
@@ -715,6 +1025,7 @@ if __name__ == "__main__":
             tts_pitch=args.pitch,
             start_from=args.start_chapter,
             ffmpeg_dir=args.ffmpeg_dir,
+            retry_locked=args.retry_locked,
         )
 
     if patreon_urls:

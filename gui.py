@@ -74,35 +74,97 @@ class ChapterPickerDialog(ctk.CTkToplevel):
         self.chapters = chapters
         self.on_select = on_select
 
+        self._search_after_id = None
+        self._matches = []
+        self._shown = 0
+
         self.search_var = ctk.StringVar()
-        self.search_entry = ctk.CTkEntry(self, placeholder_text="Search chapters...", textvariable=self.search_var)
+        self.search_entry = ctk.CTkEntry(
+            self, placeholder_text="Search by title, or type a chapter number...", textvariable=self.search_var,
+        )
         self.search_entry.pack(fill="x", padx=10, pady=(10, 5))
-        self.search_var.trace_add("write", lambda *_args: self._refresh_list())
+        # Debounced: rebuilding the list on every keystroke lags on long fictions.
+        self.search_var.trace_add("write", lambda *_args: self._schedule_refresh())
+        self.search_entry.bind("<Return>", lambda _e: self._select_first_match())
+
+        self.count_label = ctk.CTkLabel(self, text="", anchor="w")
+        self.count_label.pack(fill="x", padx=12)
 
         self.list_frame = ctk.CTkScrollableFrame(self)
         self.list_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         self.cancel_button = ctk.CTkButton(self, text="Cancel", command=self.destroy)
         self.cancel_button.pack(pady=(0, 10))
+        self.bind("<Escape>", lambda _e: self.destroy())
 
         self._refresh_list()
         self.search_entry.focus_set()
 
+    def _schedule_refresh(self):
+        if self._search_after_id is not None:
+            self.after_cancel(self._search_after_id)
+        self._search_after_id = self.after(200, self._refresh_list)
+
     def _refresh_list(self):
+        """Show the matches in pages of PAGE_SIZE buttons - creating thousands of
+        widgets at once freezes the window on fictions with 1000+ chapters."""
+        self._search_after_id = None
         query = self.search_var.get().strip().lower()
         for widget in self.list_frame.winfo_children():
             widget.destroy()
 
-        for chapter in self.chapters:
-            display = f"{chapter['index'] + 1}: {chapter['title']}"
-            if query and query not in display.lower():
-                continue
+        if query.isdigit():
+            # A number jumps to that chapter (and the ones after it).
+            start = max(0, int(query) - 1)
+            self._matches = self.chapters[start:]
+        elif query:
+            self._matches = [c for c in self.chapters if query in self._display(c).lower()]
+        else:
+            self._matches = list(self.chapters)
+
+        self._shown = 0
+        self._more_button = None
+        self._show_more()
+
+    PAGE_SIZE = 150
+
+    @staticmethod
+    def _display(chapter):
+        return f"{chapter['index'] + 1}: {chapter['title']}"
+
+    def _show_more(self):
+        if self._more_button is not None:
+            self._more_button.destroy()
+            self._more_button = None
+
+        page = self._matches[self._shown:self._shown + self.PAGE_SIZE]
+        for chapter in page:
             button = ctk.CTkButton(
-                self.list_frame, text=display, anchor="w",
+                self.list_frame, text=self._display(chapter), anchor="w",
                 fg_color="transparent", hover_color=("gray80", "gray30"),
+                text_color=("gray10", "gray90"),
                 command=lambda c=chapter: self._select(c),
             )
             button.pack(fill="x", pady=1)
+        self._shown += len(page)
+
+        total = len(self._matches)
+        if not total:
+            self.count_label.configure(text="No chapters match.")
+        elif self._shown < total:
+            self.count_label.configure(text=f"Showing {self._shown} of {total} - search or type a number to narrow it down.")
+            self._more_button = ctk.CTkButton(self.list_frame, text=f"Show {min(self.PAGE_SIZE, total - self._shown)} more...",
+                                              command=self._show_more)
+            self._more_button.pack(fill="x", pady=(6, 2))
+        else:
+            self.count_label.configure(text=f"{total} chapter(s)")
+
+    def _select_first_match(self):
+        if self._search_after_id is not None:
+            self.after_cancel(self._search_after_id)
+            self._refresh_list()
+        if self._matches:
+            self._select(self._matches[0])
 
     def _select(self, chapter):
         self.on_select(chapter)
@@ -271,7 +333,7 @@ class App(ctk.CTk):
         self.chapter_entry.pack(side="left", fill="x", expand=True, padx=10, pady=10)
 
         self.fetch_chapters_button = ctk.CTkButton(
-            self.range_frame, text="Fetch Chapters", width=110, state="disabled",
+            self.range_frame, text="Fetch Chapters", width=110,
             command=self.fetch_chapters_for_dropdown,
         )
         self.fetch_chapters_button.pack(side="right", padx=10)
@@ -299,6 +361,14 @@ class App(ctk.CTk):
 
         self.check_library_button = ctk.CTkButton(self.library_frame, text="Check Library for Updates", command=self.check_library_for_updates)
         self.check_library_button.grid(row=0, column=4, padx=(5, 10), pady=10)
+
+        self.retry_locked_var = ctk.BooleanVar(value=False)
+        self.retry_locked_check = ctk.CTkCheckBox(
+            self.library_frame, variable=self.retry_locked_var,
+            text=f"Re-check skipped (patron-only/removed) chapters now "
+                 f"(otherwise automatic after {main.LOCKED_RECHECK_DAYS} days)",
+        )
+        self.retry_locked_check.grid(row=1, column=0, columnspan=5, sticky="w", padx=10, pady=(0, 10))
 
         # 7. Action Area
         self.action_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -421,8 +491,20 @@ class App(ctk.CTk):
         path = self.get_library_path()
         added = 0
         for url in urls:
-            if library.add_to_library(url, path):
-                added += 1
+            if not main_patreon.is_patreon_url(url):
+                try:
+                    main.normalize_fiction_url(url)
+                except ValueError as e:
+                    self.log(f"Skipped: {e}")
+                    continue
+            try:
+                if library.add_to_library(url, path):
+                    added += 1
+                else:
+                    self.log(f"Already in library: {url}")
+            except OSError as e:
+                self.log(f"Error: couldn't write the library file ({path}): {e}")
+                return
         self.log(f"Added {added}/{len(urls)} URL(s) to library ({path}).")
 
     def load_library_into_queue(self):
@@ -464,15 +546,31 @@ class App(ctk.CTk):
     def toggle_range_option(self):
         is_start = self.range_var.get() == "start"
         self.chapter_entry.configure(state="normal" if is_start else "disabled")
-        self.fetch_chapters_button.configure(state="normal" if is_start else "disabled")
+        # Fetch Chapters stays clickable either way; picking a chapter switches to "Start from".
 
     def fetch_chapters_for_dropdown(self):
-        urls = self.get_queued_urls()
-        if len(urls) != 1:
-            self.log("Error: 'Fetch Chapters' needs exactly one URL in the queue box.")
+        if getattr(self, "_fetching_chapters", False):
+            return
+        urls = [u for u in self.get_queued_urls() if not main_patreon.is_patreon_url(u)]
+        if not urls:
+            self.log("Error: Paste a RoyalRoad fiction URL into the queue box first, then click 'Fetch Chapters'.")
+            return
+        if len(urls) > 1:
+            self.log("Error: 'Fetch Chapters' works on one fiction at a time - leave just one RoyalRoad URL in the queue box.")
             return
 
-        url = urls[0]
+        try:
+            url = main.normalize_fiction_url(urls[0])
+        except ValueError as e:
+            self.log(f"Error: {e}")
+            return
+
+        # Reuse an earlier fetch of the same fiction instead of hitting the site again.
+        if self._fetched_chapters and self._fetched_chapters_url == url:
+            ChapterPickerDialog(self, self._fetched_chapters, self._on_chapter_picked)
+            return
+
+        self._fetching_chapters = True
         self.fetch_chapters_button.configure(state="disabled", text="Fetching...")
         self.log(f"Fetching chapter list for {url}...")
 
@@ -481,14 +579,17 @@ class App(ctk.CTk):
         thread.start()
 
     def _fetch_chapters_worker(self, url):
+        log = lambda message, *_args, **_kwargs: self.after(0, lambda: self.log(message))
         try:
-            chapters = main.fetch_chapter_list(url)
+            chapters = main.fetch_chapter_list(url, log=log)
         except Exception as e:
-            self.after(0, lambda: self._on_chapters_fetch_failed(str(e)))
+            error = str(e) or e.__class__.__name__
+            self.after(0, lambda: self._on_chapters_fetch_failed(error))
             return
         self.after(0, lambda: self._on_chapters_fetched(url, chapters))
 
     def _on_chapters_fetched(self, url, chapters):
+        self._fetching_chapters = False
         self._fetched_chapters = chapters
         self._fetched_chapters_url = url
         self.fetch_chapters_button.configure(state="normal", text="Fetch Chapters")
@@ -496,17 +597,39 @@ class App(ctk.CTk):
         ChapterPickerDialog(self, chapters, self._on_chapter_picked)
 
     def _on_chapters_fetch_failed(self, error):
+        self._fetching_chapters = False
         self.fetch_chapters_button.configure(state="normal", text="Fetch Chapters")
         self.log(f"Error fetching chapter list: {error}")
 
     def _on_chapter_picked(self, chapter):
-        self.chapter_var.set(f"{chapter['index'] + 1}: {chapter['title']}")
+        self._picked_chapter = chapter
+        self._picked_chapter_url = self._fetched_chapters_url
+        self.range_var.set("start")
+        self.toggle_range_option()
+        self.chapter_var.set(self._chapter_display(chapter))
 
-    def get_start_from_value(self):
-        """The value to use for start_from: a fetched chapter's number if the
-        dropdown selection matches one, otherwise whatever was typed/selected as-is
-        (so a manually-typed chapter number or URL still works without fetching)."""
+    @staticmethod
+    def _chapter_display(chapter):
+        return f"{chapter['index'] + 1}: {chapter['title']}"
+
+    def get_start_from_value(self, urls=None):
+        """The value to use for start_from. A chapter picked from the list is
+        passed as its link (so it can't silently map to the wrong chapter of a
+        different fiction); otherwise whatever was typed - a chapter number or
+        chapter URL - is used as-is."""
         raw = self.chapter_var.get().strip()
+        picked = getattr(self, "_picked_chapter", None)
+        if picked and raw == self._chapter_display(picked):
+            if urls is not None:
+                try:
+                    normalized = {main.normalize_fiction_url(u) for u in urls if not main_patreon.is_patreon_url(u)}
+                except ValueError:
+                    normalized = set()
+                if self._picked_chapter_url not in normalized:
+                    self.log("Note: the picked chapter belongs to a fiction that's no longer in the queue - "
+                             "click 'Fetch Chapters' again for the new URL.")
+                    return ""
+            return picked.get("href") or str(picked["index"] + 1)
         match = CHAPTER_OPTION_RE.match(raw)
         return match.group(1) if match else raw
 
@@ -533,7 +656,7 @@ class App(ctk.CTk):
 
         start_from = None
         if self.range_var.get() == "start":
-            start_from = self.get_start_from_value()
+            start_from = self.get_start_from_value(urls)
             if not start_from:
                 self.log("Error: Pick (or fetch and pick) a chapter to start from, or choose 'Full download'.")
                 return
@@ -551,7 +674,7 @@ class App(ctk.CTk):
         thread.start()
 
     def stop_download(self):
-        self.log("Stopping... (waiting for current chapter to finish)")
+        self.log("Stopping... (finishing the current step - audio generation can take a moment)")
         self.stop_event.set()
         self.stop_button.configure(state="disabled")
 
@@ -579,6 +702,7 @@ class App(ctk.CTk):
                     royalroad_urls,
                     status_callback=lambda msg, progress=None, total=len(royalroad_urls): self.update_status_from_thread(msg, progress, total),
                     start_from=start_from,
+                    retry_locked=self.retry_locked_var.get(),
                     **common,
                 )
 
