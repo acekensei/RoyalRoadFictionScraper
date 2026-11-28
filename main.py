@@ -691,6 +691,69 @@ def _split_into_parts(durations_ms, split_hours):
     return parts
 
 
+AUDIOBOOK_CACHE_DIRNAME = ".audiobook_cache"
+
+
+def _ensure_aac_cache(output_directory, manifest, chapters, log):
+    """Make sure each chapter has an up-to-date AAC copy in .audiobook_cache
+    (re-made only when its MP3 changed), converting missing ones in parallel.
+    Returns {manifest key: (aac path, duration ms)}; chapters whose conversion
+    failed are left out."""
+    import secondary
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache_dir = os.path.join(output_directory, AUDIOBOOK_CACHE_DIRNAME)
+    os.makedirs(cache_dir, exist_ok=True)
+    ready, todo = {}, []
+    for key, entry in chapters:
+        mp3 = os.path.join(output_directory, entry["audio_file"])
+        stat = os.stat(mp3)
+        source_sig = f"{stat.st_size}-{int(stat.st_mtime)}"
+        aac = os.path.join(cache_dir, os.path.splitext(entry["audio_file"])[0] + ".m4a")
+        if entry.get("aac_sig") == source_sig and entry.get("aac_ms") and os.path.exists(aac):
+            ready[key] = (aac, entry["aac_ms"])
+        else:
+            todo.append((key, mp3, aac, source_sig))
+
+    if todo:
+        workers = max(1, min(8, (os.cpu_count() or 2) - 1))
+        log(f"Preparing {len(todo)} chapter(s) for the audiobook ({workers} at a time; only needed once per chapter)...", None)
+
+        def convert(item):
+            key, mp3, aac, source_sig = item
+            if not secondary.encode_chapter_aac(mp3, aac):
+                return key, None, None, secondary.last_error
+            return key, aac, secondary._probe_duration_ms(aac), source_sig
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(convert, todo))
+        with MANIFEST_LOCK:
+            for key, aac, ms, sig_or_error in results:
+                if aac and ms:
+                    ready[key] = (aac, ms)
+                    if key in manifest:
+                        manifest[key]["aac_sig"] = sig_or_error
+                        manifest[key]["aac_ms"] = ms
+                else:
+                    log(f"  Couldn't prepare a chapter for the audiobook: {sig_or_error}", None)
+            save_manifest(output_directory, manifest)
+    return ready
+
+
+def _prune_aac_cache(output_directory, chapters):
+    """Delete cached AAC copies that no longer belong to any chapter."""
+    cache_dir = os.path.join(output_directory, AUDIOBOOK_CACHE_DIRNAME)
+    if not os.path.isdir(cache_dir):
+        return
+    keep = {os.path.splitext(entry["audio_file"])[0] + ".m4a" for _key, entry in chapters}
+    for name in os.listdir(cache_dir):
+        if name not in keep:
+            try:
+                os.remove(os.path.join(cache_dir, name))
+            except OSError:
+                pass
+
+
 def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log, cover_path=None,
                      split_hours=0, audio_from_order=None, done_progress=None):
     """(Re)build the .m4b audiobook(s) from the chapters' MP3s: embedded title,
@@ -714,7 +777,7 @@ def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log,
 
     # Durations are needed for chapter markers and splitting; cache them in the
     # manifest so long books aren't re-probed on every run.
-    durations, probed = [], False
+    durations = []
     for key, e in chapters:
         ms = e.get("audio_ms")
         if not ms:
@@ -722,13 +785,15 @@ def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log,
             with MANIFEST_LOCK:
                 if key in manifest and ms:
                     manifest[key]["audio_ms"] = ms
-                    probed = True
         durations.append(ms or 0)
 
     parts = _split_into_parts(durations, split_hours)
     author = meta.get("author")
     built, wanted_names = [], set()
     signatures = dict(meta.get("audiobook_signatures", {}))
+
+    # Work out which parts actually need (re)building first.
+    plans = []
     for part_number, indexes in enumerate(parts, start=1):
         name = f"{safe_book_name}.m4b" if len(parts) == 1 else f"{safe_book_name} - Part {part_number}.m4b"
         wanted_names.add(name)
@@ -744,16 +809,36 @@ def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log,
             log(f"Audiobook already up to date: {name}", None)
             built.append(path)
             continue
+        plans.append((name, path, indexes, files, titles, part_title, signature))
 
-        hours = sum(durations[i] for i in indexes) / 3_600_000
-        log(f"Assembling audiobook {name} ({len(files)} chapters, {hours:.1f} h)...", None)
-        if secondary.build_audiobook(files, titles, path, title=part_title, author=author, cover_path=cover_path,
-                                     album=book_name, durations_ms=[durations[i] for i in indexes]):
+    # Chapters are converted to AAC once and cached, so building a part is a
+    # quick copy instead of re-encoding every chapter of the book each time.
+    cached = {}
+    if plans:
+        needed = [chapters[i] for plan in plans for i in plan[2]]
+        cached = _ensure_aac_cache(output_directory, manifest, needed, log)
+
+    for name, path, indexes, files, titles, part_title, signature in plans:
+        keys = [chapters[i][0] for i in indexes]
+        if all(key in cached for key in keys):
+            build_files = [cached[key][0] for key in keys]
+            build_durations = [cached[key][1] for key in keys]
+            copy_audio = True
+        else:  # a chapter couldn't be cached - fall back to encoding from the MP3s
+            build_files, build_durations, copy_audio = files, [durations[i] for i in indexes], False
+
+        hours = sum(build_durations) / 3_600_000
+        log(f"Assembling audiobook {name} ({len(build_files)} chapters, {hours:.1f} h)...", None)
+        if secondary.build_audiobook(build_files, titles, path, title=part_title, author=author, cover_path=cover_path,
+                                     album=book_name, durations_ms=build_durations, copy_audio=copy_audio):
             signatures[name] = signature
             built.append(path)
             log(f"Saved audiobook: {path}", done_progress)
         else:
             log(f"Failed to assemble audiobook {name}: {getattr(secondary, 'last_error', None) or 'see log'}", None)
+
+    if audio_from_order is None:  # with a partial audiobook, other chapters' caches are still useful
+        _prune_aac_cache(output_directory, chapters)
 
     # Remove outputs from a previous split setting (e.g. a single .m4b that's now in parts).
     stale_pattern = re.compile(re.escape(safe_book_name) + r"( - Part \d+)?\.m4b$")
@@ -807,12 +892,24 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
                      done_progress=done_progress)
 
 
-class _BackgroundNarrator:
-    """Narrates chapters on a worker thread while the main loop keeps
-    downloading, so a book doesn't wait ~1 minute per chapter for audio before
-    fetching the next one. Chapters are narrated in the order submitted."""
+NARRATION_WORKERS = 2          # chapters narrated at the same time
+RATE_LIMIT_RETRY_DELAY = 30    # seconds to wait before retrying a rate-limited chapter
 
-    def __init__(self, output_directory, manifest, tts, log, emit, counts, book_name, total, stop_event):
+
+def _is_rate_limited(reason):
+    text = str(reason or "").lower()
+    return "429" in text or "rate-limit" in text or "rate limit" in text
+
+
+class _BackgroundNarrator:
+    """Narrates chapters on worker threads while the main loop keeps
+    downloading, so a book doesn't wait for audio before fetching the next
+    chapter. Up to NARRATION_WORKERS chapters are narrated at once; if
+    Microsoft starts rate-limiting, it drops to one at a time for the rest of
+    the book and retries the affected chapter once after a pause."""
+
+    def __init__(self, output_directory, manifest, tts, log, emit, counts, book_name, total, stop_event,
+                 workers=NARRATION_WORKERS):
         import queue
         self.output_directory, self.manifest, self.tts = output_directory, manifest, tts
         self.log, self.emit, self.counts = log, emit, counts
@@ -820,31 +917,66 @@ class _BackgroundNarrator:
         self.queue = queue.Queue()
         self.pending = 0
         self._lock = threading.Lock()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        # Adaptive limit on concurrent chapters (lowered on rate limiting).
+        self._slots = threading.Condition()
+        self._limit = max(1, workers)
+        self._active = 0
+        self.threads = [threading.Thread(target=self._run, daemon=True) for _ in range(max(1, workers))]
+        for thread in self.threads:
+            thread.start()
 
-    def submit(self, chapter_id, title, number):
+    def submit(self, chapter_id, title, number, retried=False):
         with self._lock:
             self.pending += 1
-        self.queue.put((chapter_id, title, number))
+        self.queue.put((chapter_id, title, number, retried))
+
+    def _acquire_slot(self):
+        with self._slots:
+            while self._active >= self._limit:
+                self._slots.wait(timeout=0.5)
+            self._active += 1
+
+    def _release_slot(self):
+        with self._slots:
+            self._active -= 1
+            self._slots.notify_all()
+
+    def _narrate(self, chapter_id, title, number, retried):
+        self._acquire_slot()
+        try:
+            result = ensure_chapter_audio(self.output_directory, self.manifest, chapter_id, *self.tts, self.log)
+        finally:
+            self._release_slot()
+
+        if result == "made":
+            with self._lock:
+                self.counts["audio_made"] += 1
+            self.emit("chapter_narrated", book=self.book_name, chapter=title, number=number, total=self.total)
+        elif result != "skipped":
+            if _is_rate_limited(result) and not retried:
+                with self._slots:
+                    lowered = self._limit > 1
+                    self._limit = 1
+                self.log(f"  Microsoft is rate-limiting narration{' - switching to one chapter at a time' if lowered else ''}; "
+                         f"retrying '{title}' in {RATE_LIMIT_RETRY_DELAY}s...")
+                if not _sleep(RATE_LIMIT_RETRY_DELAY, self.stop_event):
+                    self.submit(chapter_id, title, number, retried=True)
+                return
+            with self._lock:
+                self.counts["audio_failed"] += 1
+            self.emit("audio_failed", book=self.book_name, chapter=title, number=number,
+                      total=self.total, reason=result)
 
     def _run(self):
         while True:
             item = self.queue.get()
             if item is None:
                 return
-            chapter_id, title, number = item
+            chapter_id, title, number, retried = item
             try:
                 if self.stop_event and self.stop_event.is_set():
                     continue  # stopping: leave the rest for the next run
-                result = ensure_chapter_audio(self.output_directory, self.manifest, chapter_id, *self.tts, self.log)
-                if result == "made":
-                    self.counts["audio_made"] += 1
-                    self.emit("chapter_narrated", book=self.book_name, chapter=title, number=number, total=self.total)
-                elif result != "skipped":
-                    self.counts["audio_failed"] += 1
-                    self.emit("audio_failed", book=self.book_name, chapter=title, number=number,
-                              total=self.total, reason=result)
+                self._narrate(chapter_id, title, number, retried)
             except Exception as e:
                 self.log(f"  Audio failed for '{title}': {e}")
             finally:
@@ -852,13 +984,18 @@ class _BackgroundNarrator:
                     self.pending -= 1
 
     def finish(self):
-        """Wait for every submitted chapter (or until Stop is pressed)."""
-        remaining = self.pending
-        if remaining and not (self.stop_event and self.stop_event.is_set()):
-            self.log(f"Downloads done - waiting for narration of {remaining} chapter(s) to finish...")
-        self.queue.put(None)
-        while self.thread.is_alive():
-            self.thread.join(timeout=0.5)
+        """Wait for every submitted chapter (including rate-limit retries), or until Stop."""
+        if self.pending and not (self.stop_event and self.stop_event.is_set()):
+            self.log(f"Downloads done - waiting for narration of {self.pending} chapter(s) to finish...")
+        # A retry can be re-queued while we wait, so only send the stop
+        # markers once nothing is pending any more.
+        while self.pending > 0 and not (self.stop_event and self.stop_event.is_set()):
+            time.sleep(0.3)
+        for _ in self.threads:
+            self.queue.put(None)
+        for thread in self.threads:
+            while thread.is_alive():
+                thread.join(timeout=0.5)
 
 
 def download_chapters(fiction, output_format="epub", enable_tts=False, status_callback=None,

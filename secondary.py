@@ -3,6 +3,7 @@ import edge_tts
 import os
 import shutil
 import uuid
+import threading
 import subprocess
 from tkinter import Tk, filedialog
 
@@ -25,7 +26,16 @@ AVAILABLE_VOICES = [
 DEFAULT_VOICE = AVAILABLE_VOICES[0]
 MAX_RETRIES = 5
 RETRY_DELAY = 2
+# Characters per narration request. Long chapters use big pieces (each request
+# has connection overhead: 5000-char pieces narrated a 33 KB chapter in 111s vs
+# 164s with 2500); short chapters are split smaller so at least TTS_CONCURRENCY
+# pieces run in parallel. Joins are seamless either way.
 CHARACTER_LIMIT = 5000
+MIN_PIECE_CHARACTERS = 1200
+
+
+def _piece_limit(text):
+    return max(MIN_PIECE_CHARACTERS, min(CHARACTER_LIMIT, -(-len(text) // TTS_CONCURRENCY)))
 CONCURRENT_LIMIT = 5  # Number of parallel downloads
 
 
@@ -193,7 +203,19 @@ TTS_CONCURRENCY = 3  # chunks narrated in parallel per chapter (more risks Micro
 
 # Why the most recent conversion failed, in plain words - the GUI build has no
 # console, so callers log this instead of pointing at print() output.
-last_error = None
+_error_state = threading.local()
+
+
+def _set_error(message):
+    _error_state.message = message
+
+
+def __getattr__(name):
+    # `secondary.last_error` reads the calling thread's own value, so two
+    # chapters narrated in parallel never report each other's failures.
+    if name == "last_error":
+        return getattr(_error_state, "message", None)
+    raise AttributeError(name)
 
 
 def _explain_tts_error(error):
@@ -210,7 +232,6 @@ def _explain_tts_error(error):
 
 
 async def run_with_retries(text: str, file_name: str, semaphore: asyncio.Semaphore, voice: str, rate: str, pitch: str):
-    global last_error
     async with semaphore:
         for attempt in range(MAX_RETRIES):
             try:
@@ -220,7 +241,7 @@ async def run_with_retries(text: str, file_name: str, semaphore: asyncio.Semapho
                 print(f"Chunk saved: {file_name}")
                 return True
             except Exception as e:
-                last_error = _explain_tts_error(e)
+                _set_error(_explain_tts_error(e))
                 print(f"Attempt {attempt + 1} failed for {file_name}: {e}")
                 if "403" in str(e) and attempt >= 1:
                     return False  # an outdated client won't start working on retry 5
@@ -245,7 +266,6 @@ def _ffmpeg_error_summary(stderr_bytes):
 
 
 def concatenate_audio(files, output_file):
-    global last_error
     print(f"Combining {len(files)} audio files into {output_file}...")
 
     # Create a temporary file list for ffmpeg, next to the output file
@@ -277,11 +297,11 @@ def concatenate_audio(files, output_file):
 
     except subprocess.CalledProcessError as e:
         print(f"FFmpeg Error: {e.stderr.decode('utf-8', 'replace')}")
-        last_error = f"FFmpeg failed to join the audio chunks: {_ffmpeg_error_summary(e.stderr)}"
+        _set_error(f"FFmpeg failed to join the audio chunks: {_ffmpeg_error_summary(e.stderr)}")
         return False
     except Exception as e:
         print(f"CRITICAL ERROR: Failed to save final file {output_file}: {e}")
-        last_error = f"Failed to save {os.path.basename(output_file)}: {e}"
+        _set_error(f"Failed to save {os.path.basename(output_file)}: {e}")
         return False
     finally:
         # Cleanup the list file
@@ -329,13 +349,43 @@ def _prepare_cover(cover_path, work_dir):
         return None, False
 
 
+# Edge's narration MP3s are 24 kHz mono at 48 kbps, so 64 kbps AAC keeps all of
+# their quality. The "fast" AAC coder is ~9x quicker than FFmpeg's default
+# (6s vs 54s for a 32-minute chapter) with no audible difference for speech.
+AUDIOBOOK_BITRATE = "64k"
+AAC_ENCODE_ARGS = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", AUDIOBOOK_BITRATE]
+
+
+def encode_chapter_aac(source_path, output_path):
+    """Encode one chapter's MP3 to AAC (.m4a) - the audiobook's own format - so
+    the .m4b can later be assembled by copying instead of re-encoding the
+    whole book. Writes to a temp file first. Returns True on success."""
+    temp = f"{output_path}.{uuid.uuid4().hex[:6]}.tmp.m4a"
+    try:
+        _run_hidden([get_ffmpeg_path(), "-i", source_path, "-vn", *AAC_ENCODE_ARGS,
+                     "-f", "mp4", temp, "-y"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        os.replace(temp, output_path)
+        return True
+    except subprocess.CalledProcessError as e:
+        _set_error(f"FFmpeg couldn't convert {os.path.basename(source_path)}: {_ffmpeg_error_summary(e.stderr)}")
+        return False
+    except OSError as e:
+        _set_error(f"Couldn't save {os.path.basename(output_path)}: {e}")
+        return False
+    finally:
+        if os.path.exists(temp):
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+
+
 def build_audiobook(chapter_files, chapter_titles, output_path, title=None, author=None, cover_path=None,
-                    album=None, durations_ms=None):
+                    album=None, durations_ms=None, copy_audio=False):
     """Combine one finished audio file per chapter into an M4B audiobook with
     chapter markers, title/author tags and (if given) embedded cover art.
     Writes to a temporary file first, so a failed rebuild never destroys the
     previous audiobook. Leaves the per-chapter source files untouched."""
-    global last_error
     if not chapter_files:
         return False
 
@@ -375,18 +425,21 @@ def build_audiobook(chapter_files, chapter_titles, output_path, title=None, auth
         cmd += ["-map", "0:a", "-map_metadata", "1", "-map_chapters", "1"]
         if cover_file:
             cmd += ["-map", "2:v", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
-        cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4", temp_output, "-y"]
+        # copy_audio: inputs are already AAC (see encode_chapter_aac), so just
+        # stitch them together - seconds instead of re-encoding the whole book.
+        cmd += (["-c:a", "copy"] if copy_audio else AAC_ENCODE_ARGS)
+        cmd += ["-movflags", "+faststart", "-f", "mp4", temp_output, "-y"]
         _run_hidden(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         os.replace(temp_output, output_path)
         print(f"Successfully created audiobook {output_path}")
         return True
     except subprocess.CalledProcessError as e:
         print(f"FFmpeg Error building audiobook: {e.stderr.decode('utf-8', 'replace')}")
-        last_error = f"FFmpeg failed to build the audiobook: {_ffmpeg_error_summary(e.stderr)}"
+        _set_error(f"FFmpeg failed to build the audiobook: {_ffmpeg_error_summary(e.stderr)}")
         return False
     except Exception as e:
         print(f"CRITICAL ERROR: Failed to build audiobook {output_path}: {e}")
-        last_error = f"Failed to build the audiobook: {e}"
+        _set_error(f"Failed to build the audiobook: {e}")
         return False
     finally:
         for f in (list_file_name, metadata_file_name, temp_output) + ((cover_file,) if cover_is_temp else ()):
@@ -400,7 +453,6 @@ def build_audiobook(chapter_files, chapter_titles, output_path, title=None, auth
 def preview_voice(voice, rate="+0%", pitch="+0Hz", text=None):
     """Narrate a short sample with the given voice settings and return the
     path of a WAV file (playable with winsound), or None on failure (see last_error)."""
-    global last_error
     import tempfile
     sample = text or ("Hello! This is how chapters will sound with this voice. "
                       "The storm rolled in over the mountains as the apprentice lit the lantern.")
@@ -414,8 +466,8 @@ def preview_voice(voice, rate="+0%", pitch="+0Hz", text=None):
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         return wav
     except Exception as e:
-        last_error = _explain_tts_error(e) if not isinstance(e, subprocess.CalledProcessError) else \
-            f"FFmpeg couldn't convert the preview: {_ffmpeg_error_summary(e.stderr)}"
+        _set_error(_explain_tts_error(e) if not isinstance(e, subprocess.CalledProcessError) else
+                   f"FFmpeg couldn't convert the preview: {_ffmpeg_error_summary(e.stderr)}")
         return None
 
 
@@ -454,7 +506,7 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
         print(f"Skipping empty file: {file_path}")
         return None
 
-    chunks = split_text(user_text, CHARACTER_LIMIT)
+    chunks = split_text(user_text, _piece_limit(user_text))
 
     target_dir = os.path.dirname(os.path.abspath(file_path))
     raw_base_name = os.path.splitext(os.path.basename(file_path))[0]
@@ -513,8 +565,7 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
     try:
         success = concatenate_audio(ordered_files, output_filename)  # sets last_error on failure
     except Exception as e:
-        global last_error
-        last_error = f"Unexpected error joining audio chunks: {e}"
+        _set_error(f"Unexpected error joining audio chunks: {e}")
         print(f"Unexpected error during concatenation wrapper: {e}")
     finally:
         # Chunks are regenerated on the next attempt anyway, so never leave them behind.
@@ -550,7 +601,6 @@ def convert_text_file_to_audio(file_path, voice=DEFAULT_VOICE, rate="+0%", pitch
     This handles the asyncio loop and semaphore creation internally.
     Returns the path to the generated MP3, or None on failure.
     """
-    global last_error
-    last_error = None
+    _set_error(None)
     semaphore = asyncio.Semaphore(TTS_CONCURRENCY)
     return asyncio.run(process_single_file(file_path, semaphore, voice, rate, pitch))
