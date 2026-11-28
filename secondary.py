@@ -230,7 +230,22 @@ async def run_with_retries(text: str, file_name: str, semaphore: asyncio.Semapho
                     print(f"Max retries reached for {file_name}.")
                     return False
 
+def _concat_list_line(path):
+    """One line of an FFmpeg concat-demuxer list. Paths are single-quoted, so a
+    ' in the path (e.g. a "Storm's Apprentice" folder) must be written as '\\''
+    - otherwise FFmpeg cuts the path off at the apostrophe and fails."""
+    safe_path = os.path.abspath(path).replace("\\", "/").replace("'", "'\\''")
+    return f"file '{safe_path}'\n"
+
+
+def _ffmpeg_error_summary(stderr_bytes):
+    """The last meaningful line of FFmpeg's stderr (the banner comes first)."""
+    lines = [l.strip() for l in (stderr_bytes or b"").decode("utf-8", "replace").splitlines() if l.strip()]
+    return lines[-1] if lines else "unknown FFmpeg error"
+
+
 def concatenate_audio(files, output_file):
+    global last_error
     print(f"Combining {len(files)} audio files into {output_file}...")
 
     # Create a temporary file list for ffmpeg, next to the output file
@@ -239,10 +254,7 @@ def concatenate_audio(files, output_file):
     try:
         with open(list_file_name, 'w', encoding='utf-8') as f:
             for fname in files:
-                # FFmpeg concat demuxer format: file 'path/to/file.mp3'
-                # Escape backslashes for Windows
-                safe_path = fname.replace('\\', '/')
-                f.write(f"file '{safe_path}'\n")
+                f.write(_concat_list_line(fname))
 
         # Run FFmpeg command
         # ffmpeg -f concat -safe 0 -i list.txt -c copy output.mp3
@@ -263,10 +275,12 @@ def concatenate_audio(files, output_file):
         return True
 
     except subprocess.CalledProcessError as e:
-        print(f"FFmpeg Error: {e.stderr.decode()}")
+        print(f"FFmpeg Error: {e.stderr.decode('utf-8', 'replace')}")
+        last_error = f"FFmpeg failed to join the audio chunks: {_ffmpeg_error_summary(e.stderr)}"
         return False
     except Exception as e:
         print(f"CRITICAL ERROR: Failed to save final file {output_file}: {e}")
+        last_error = f"Failed to save {os.path.basename(output_file)}: {e}"
         return False
     finally:
         # Cleanup the list file
@@ -305,8 +319,7 @@ def build_audiobook(chapter_files, chapter_titles, output_path):
     try:
         with open(list_file_name, "w", encoding="utf-8") as f:
             for fname in chapter_files:
-                safe_path = os.path.abspath(fname).replace('\\', '/')
-                f.write(f"file '{safe_path}'\n")
+                f.write(_concat_list_line(fname))
 
         metadata_lines = [";FFMETADATA1"]
         cursor_ms = 0
@@ -318,7 +331,9 @@ def build_audiobook(chapter_files, chapter_titles, output_path):
             metadata_lines.append("TIMEBASE=1/1000")
             metadata_lines.append(f"START={start_ms}")
             metadata_lines.append(f"END={end_ms}")
-            escaped_title = title.replace("=", "\\=").replace(";", "\\;").replace("#", "\\#").replace("\\", "\\\\").replace("\n", "\\\n")
+            # Backslash first, or it would double-escape the escapes added after it.
+            escaped_title = (title.replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;")
+                             .replace("#", "\\#").replace("\n", "\\\n"))
             metadata_lines.append(f"title={escaped_title}")
             cursor_ms = end_ms
 
@@ -336,7 +351,9 @@ def build_audiobook(chapter_files, chapter_titles, output_path):
         print(f"Successfully created audiobook {output_path}")
         return True
     except subprocess.CalledProcessError as e:
-        print(f"FFmpeg Error building audiobook: {e.stderr.decode()}")
+        print(f"FFmpeg Error building audiobook: {e.stderr.decode('utf-8', 'replace')}")
+        global last_error
+        last_error = f"FFmpeg failed to build the audiobook: {_ffmpeg_error_summary(e.stderr)}"
         return False
     except Exception as e:
         print(f"CRITICAL ERROR: Failed to build audiobook {output_path}: {e}")
@@ -376,6 +393,12 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
     base_name = safe_filename(raw_base_name)
     output_filename = os.path.join(target_dir, f"{base_name}.mp3")
 
+    # Remove chunk files orphaned by earlier failed/interrupted attempts - their
+    # names are random per attempt, so they'd never be reused or cleaned up.
+    import glob
+    orphan_pattern = os.path.join(glob.escape(target_dir), f"{glob.escape(base_name)}_????????_chunk_*.mp3")
+    cleanup_files(glob.glob(orphan_pattern))
+
     tasks = []
     chunk_files_map = {}
 
@@ -397,18 +420,14 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
 
     success = False
     try:
-        success = concatenate_audio(ordered_files, output_filename)
-        if not success:
-            global last_error
-            last_error = "FFmpeg failed to join the audio chunks (temporary chunk files kept for debugging)."
-            print("Concatenation failed. Temporary files are preserved for debugging.")
+        success = concatenate_audio(ordered_files, output_filename)  # sets last_error on failure
     except Exception as e:
+        global last_error
+        last_error = f"Unexpected error joining audio chunks: {e}"
         print(f"Unexpected error during concatenation wrapper: {e}")
     finally:
-        if success:
-             cleanup_files(ordered_files)
-        else:
-            print("Files kept due to failure or error.")
+        # Chunks are regenerated on the next attempt anyway, so never leave them behind.
+        cleanup_files(ordered_files)
 
     return output_filename if success else None
 
