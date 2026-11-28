@@ -526,11 +526,17 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
             match = re.search(r"_chunk_(\d+)\.mp3$", path)
             if match and os.path.getsize(path) > 0:
                 by_number.setdefault(int(match.group(1)), []).append(path)
-        complete = (sorted(by_number) == list(range(1, len(chunks) + 1))
+        # A complete set made with the current piece size, or with the fixed
+        # CHARACTER_LIMIT older versions always used (short chapters are now
+        # split differently, but their old chunks are just as good).
+        possible_counts = {len(chunks), len(split_text(user_text, CHARACTER_LIMIT))}
+        piece_count = len(by_number)
+        complete = (piece_count in possible_counts
+                    and sorted(by_number) == list(range(1, piece_count + 1))
                     and all(len(paths) == 1 for paths in by_number.values()))
         if complete:
-            print(f"Reusing {len(chunks)} audio chunks from an earlier attempt for {base_name}.")
-            ordered_files = [by_number[i][0] for i in range(1, len(chunks) + 1)]
+            print(f"Reusing {piece_count} audio chunks from an earlier attempt for {base_name}.")
+            ordered_files = [by_number[i][0] for i in range(1, piece_count + 1)]
             try:
                 reused = concatenate_audio(ordered_files, output_filename)
             except Exception as e:
