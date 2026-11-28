@@ -560,10 +560,10 @@ def prepare_tts(log, tts_voice=None, tts_rate=None, tts_pitch=None, ffmpeg_dir=N
         secondary.set_ffmpeg_dir(ffmpeg_dir)
     if not secondary.check_ffmpeg_availability():
         log(
-            "ERROR: FFmpeg (and ffprobe) not found on PATH or in the configured FFmpeg folder. "
-            "Install FFmpeg, add it to your PATH and restart this app/terminal (Windows doesn't apply "
-            "PATH changes to already-running processes), or point directly at its folder via the GUI's "
-            "'FFmpeg folder' field or the --ffmpeg-dir CLI flag."
+            "WARNING: FFmpeg (and ffprobe) not found, so audio narration is skipped - the text is still "
+            "downloaded. To get audio, install FFmpeg (e.g. 'winget install Gyan.FFmpeg') or point at the "
+            "folder containing ffmpeg.exe via the GUI's 'FFmpeg folder' field (or --ffmpeg-dir), then run "
+            "it again: already-downloaded chapters get their audio added without re-downloading."
         )
         return None
     return tts_voice or secondary.DEFAULT_VOICE, tts_rate or "+0%", tts_pitch or "+0Hz"
@@ -642,7 +642,8 @@ def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_
             manifest[chapter_id] = entry
             save_manifest(output_directory, manifest)
         else:
-            log("  Audio generation failed (see log above).", progress)
+            reason = getattr(secondary, "last_error", None) or "unknown error"
+            log(f"  Audio generation failed: {reason} The text is saved; audio will be retried on the next run.", progress)
     except Exception as e:
         log(f"  Audio failed: {e}", progress)
 
@@ -713,8 +714,9 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
     if enable_tts and output_format == "text":
         tts_settings = prepare_tts(log, tts_voice, tts_rate, tts_pitch, ffmpeg_dir)
         if tts_settings is None:
-            return
-        tts_voice, tts_rate, tts_pitch = tts_settings
+            enable_tts = False  # still download the text; audio can be backfilled later
+        else:
+            tts_voice, tts_rate, tts_pitch = tts_settings
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"

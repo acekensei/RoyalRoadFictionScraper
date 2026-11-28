@@ -47,7 +47,29 @@ _COMMON_FFMPEG_DIRS = [
     os.path.expandvars(r"%USERPROFILE%\scoop\shims"),
     os.path.expandvars(r"%ChocolateyInstall%\bin"),
     r"C:\ProgramData\chocolatey\bin",
+    os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links"),
 ]
+
+
+def _winget_ffmpeg_dirs():
+    """winget installs FFmpeg into a version-numbered folder (e.g.
+    ...\\Packages\\Gyan.FFmpeg_...\\ffmpeg-9.0.2-full_build\\bin) that changes on
+    every upgrade - which also leaves stale PATH entries behind - so search for
+    it instead of relying on a fixed path. Newest-looking install first."""
+    import glob
+    roots = [os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages"),
+             r"C:\Program Files\WinGet\Packages"]
+    found = []
+    for root in roots:
+        if os.path.isdir(root):
+            found += glob.glob(os.path.join(root, "*FFmpeg*", "*", "bin"))
+            found += glob.glob(os.path.join(root, "*FFmpeg*", "bin"))
+    found = [d for d in found if os.path.exists(os.path.join(d, "ffmpeg.exe"))]
+    return sorted(set(found), key=os.path.getmtime, reverse=True)
+
+
+def _candidate_dirs():
+    return _COMMON_FFMPEG_DIRS + (_winget_ffmpeg_dirs() if os.name == "nt" else [])
 
 # Explicit override directory, e.g. set via the GUI's "FFmpeg folder" field or
 # the CLI's --ffmpeg-dir flag, for when ffmpeg/ffprobe aren't on PATH at all.
@@ -77,11 +99,23 @@ def _find_executable(name):
     if found:
         return found
 
-    for directory in _COMMON_FFMPEG_DIRS:
+    for directory in _candidate_dirs():
         candidate = os.path.join(directory, exe_name)
         if os.path.exists(candidate):
             return candidate
 
+    return None
+
+
+def find_ffmpeg_dir():
+    """The folder holding a working ffmpeg + ffprobe pair, or None - used by the
+    GUI to fill in the 'FFmpeg folder' field automatically."""
+    exe = ".exe" if os.name == "nt" else ""
+    dirs = ([_ffmpeg_dir_override] if _ffmpeg_dir_override else []) + \
+           [os.path.dirname(p) for p in (shutil.which("ffmpeg"),) if p] + _candidate_dirs()
+    for directory in dirs:
+        if all(os.path.exists(os.path.join(directory, tool + exe)) for tool in ("ffmpeg", "ffprobe")):
+            return directory
     return None
 
 
@@ -155,17 +189,43 @@ async def amain(text: str, file_name: str, voice: str, rate: str, pitch: str) ->
     await communicate.save(file_name)
 
 # Retry logic for each chunk conversion
+TTS_CONCURRENCY = 3  # chunks narrated in parallel per chapter (more risks Microsoft rate limits)
+
+# Why the most recent conversion failed, in plain words - the GUI build has no
+# console, so callers log this instead of pointing at print() output.
+last_error = None
+
+
+def _explain_tts_error(error):
+    text = str(error)
+    if "403" in text:
+        return ("Microsoft's text-to-speech service refused the request (HTTP 403). This usually means "
+                "edge-tts is out of date - run 'pip install -U edge-tts' (and rebuild the .exe), "
+                "or check that your PC's clock is correct.")
+    if "429" in text:
+        return "Microsoft's text-to-speech service is rate-limiting requests (HTTP 429). Try again later."
+    if "NoAudioReceived" in type(error).__name__ or "No audio" in text:
+        return f"No audio was returned - the voice name may be invalid ({text})."
+    return f"{type(error).__name__}: {text}"
+
+
 async def run_with_retries(text: str, file_name: str, semaphore: asyncio.Semaphore, voice: str, rate: str, pitch: str):
+    global last_error
     async with semaphore:
         for attempt in range(MAX_RETRIES):
             try:
                 await amain(text, file_name, voice, rate, pitch)
+                if not os.path.exists(file_name) or os.path.getsize(file_name) == 0:
+                    raise RuntimeError("No audio data was saved")
                 print(f"Chunk saved: {file_name}")
                 return True
             except Exception as e:
+                last_error = _explain_tts_error(e)
                 print(f"Attempt {attempt + 1} failed for {file_name}: {e}")
+                if "403" in str(e) and attempt >= 1:
+                    return False  # an outdated client won't start working on retry 5
                 if attempt < MAX_RETRIES - 1:
-                    await asyncio.sleep(RETRY_DELAY)
+                    await asyncio.sleep(RETRY_DELAY * (attempt + 1))
                 else:
                     print(f"Max retries reached for {file_name}.")
                     return False
@@ -329,6 +389,8 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
 
     if not all(results):
         print(f"Error: Some chunks failed to download for {base_name}. Aborting concatenation.")
+        # Chunk names are random per attempt, so leftovers would never be reused - remove them.
+        cleanup_files(list(chunk_files_map.values()))
         return None
 
     ordered_files = [chunk_files_map[i] for i in range(len(chunks))]
@@ -337,7 +399,9 @@ async def process_single_file(file_path, semaphore, voice=DEFAULT_VOICE, rate="+
     try:
         success = concatenate_audio(ordered_files, output_filename)
         if not success:
-             print("Concatenation failed. Temporary files are preserved for debugging.")
+            global last_error
+            last_error = "FFmpeg failed to join the audio chunks (temporary chunk files kept for debugging)."
+            print("Concatenation failed. Temporary files are preserved for debugging.")
     except Exception as e:
         print(f"Unexpected error during concatenation wrapper: {e}")
     finally:
@@ -376,5 +440,7 @@ def convert_text_file_to_audio(file_path, voice=DEFAULT_VOICE, rate="+0%", pitch
     This handles the asyncio loop and semaphore creation internally.
     Returns the path to the generated MP3, or None on failure.
     """
-    semaphore = asyncio.Semaphore(1)  # Simple semaphore for single file
+    global last_error
+    last_error = None
+    semaphore = asyncio.Semaphore(TTS_CONCURRENCY)
     return asyncio.run(process_single_file(file_path, semaphore, voice, rate, pitch))

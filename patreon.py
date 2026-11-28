@@ -411,8 +411,7 @@ def download_patreon(urls, session_cookie, book_name=None, output_format="epub",
     tts = None
     if enable_tts and output_format == "text":
         tts = main.prepare_tts(log, tts_voice, tts_rate, tts_pitch, ffmpeg_dir)
-        if tts is None:
-            return
+        # tts stays None if FFmpeg is missing: posts are still downloaded, just without audio.
 
     try:
         client = PatreonClient(session_cookie, log)

@@ -25,7 +25,11 @@ ctk.set_default_color_theme("blue")
 
 QUEUE_PREFIX_RE = re.compile(r"^\[(\d+)/(\d+)\]\s*")
 CHAPTER_OPTION_RE = re.compile(r"^(\d+):")
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".gui_settings.json")
+# Next to the .exe when frozen by PyInstaller (a --onefile build's __file__ lives
+# in a temp folder that's wiped every launch), otherwise next to this file.
+APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+SETTINGS_FILE = os.path.join(APP_DIR, ".gui_settings.json")
+DEFAULT_LIBRARY_PATH = os.path.join(APP_DIR, library.DEFAULT_LIBRARY_FILE)
 
 
 def load_gui_settings():
@@ -347,7 +351,7 @@ class App(ctk.CTk):
         self.library_frame.grid_columnconfigure(0, weight=1)
 
         self.library_path_entry = ctk.CTkEntry(self.library_frame, placeholder_text="library.json")
-        self.library_path_entry.insert(0, library.DEFAULT_LIBRARY_FILE)
+        self.library_path_entry.insert(0, DEFAULT_LIBRARY_PATH)
         self.library_path_entry.grid(row=0, column=0, sticky="ew", padx=(10, 5), pady=10)
 
         self.library_browse_button = ctk.CTkButton(self.library_frame, text="...", width=30, command=self.browse_library_file)
@@ -414,6 +418,20 @@ class App(ctk.CTk):
         self.patreon_cookie_var.trace_add("write", lambda *_args: self._on_cookie_changed())
 
         saved_ffmpeg_dir = settings.get("ffmpeg_dir", "")
+        if TTS_AVAILABLE:
+            def has_ffmpeg(directory):
+                return bool(directory) and all(
+                    os.path.exists(os.path.join(directory, tool + (".exe" if os.name == "nt" else "")))
+                    for tool in ("ffmpeg", "ffprobe"))
+            if not has_ffmpeg(saved_ffmpeg_dir):
+                # Missing or stale (e.g. a winget upgrade moved it) - look for one.
+                secondary.set_ffmpeg_dir(None)
+                detected = secondary.find_ffmpeg_dir()
+                if detected:
+                    if saved_ffmpeg_dir:
+                        self.log(f"Saved FFmpeg folder no longer exists - using {detected} instead.")
+                    saved_ffmpeg_dir = detected
+                    save_gui_settings({"ffmpeg_dir": detected})
         if saved_ffmpeg_dir:
             self.ffmpeg_dir_var.set(saved_ffmpeg_dir)
             if TTS_AVAILABLE:
@@ -473,7 +491,7 @@ class App(ctk.CTk):
 
     def get_library_path(self):
         path = self.library_path_entry.get().strip()
-        return path if path else library.DEFAULT_LIBRARY_FILE
+        return path if path else DEFAULT_LIBRARY_PATH
 
     def get_queued_urls(self):
         raw = self.url_textbox.get("1.0", "end")
