@@ -194,9 +194,19 @@ def split_text(text, limit):
     return chunks
 
 # Convert text chunk to speech
+# Hard limit for one narration piece. Normally ~30-90s; a connection to
+# Microsoft can go silent and never finish (edge-tts's own receive timeout
+# didn't catch it: two pieces hung for 20+ minutes and stalled a whole book),
+# so a piece that takes longer is abandoned and retried.
+PIECE_TIMEOUT = 240
+
+
 async def amain(text: str, file_name: str, voice: str, rate: str, pitch: str) -> None:
     communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-    await communicate.save(file_name)
+    try:
+        await asyncio.wait_for(communicate.save(file_name), timeout=PIECE_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"Microsoft's speech service stopped responding (no audio after {PIECE_TIMEOUT}s)")
 
 # Retry logic for each chunk conversion
 TTS_CONCURRENCY = 3  # chunks narrated in parallel per chapter (more risks Microsoft rate limits)
