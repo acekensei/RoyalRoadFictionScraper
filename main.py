@@ -517,6 +517,51 @@ def build_chapter_epubs(output_directory, cache_dir, safe_book_name, book_name, 
     return made
 
 
+def tag_chapter_mp3s(output_directory, book_name, manifest, log, author=None, cover_path=None, stop_event=None):
+    """Give every chapter MP3 the book's cover art and tags (chapter title,
+    book as album, author as artist, chapter number as track), so each
+    chapter shows the cover and sorts correctly on a phone. Only MP3s whose
+    tags are missing or out of date are touched (in parallel; audio is copied,
+    not re-encoded). Returns how many were tagged."""
+    import secondary
+    from concurrent.futures import ThreadPoolExecutor
+
+    cover_sig = str(os.path.getsize(cover_path)) if cover_path and os.path.exists(cover_path) else "none"
+    with MANIFEST_LOCK:
+        todo = []
+        for key, entry in manifest.items():
+            if key == META_KEY or entry.get("status") != "ok" or not entry.get("audio_file"):
+                continue
+            mp3 = os.path.join(output_directory, entry["audio_file"])
+            signature = f"{cover_sig}|{entry.get('title')}|{book_name}|{author}|{entry.get('order')}"
+            if os.path.exists(mp3) and entry.get("mp3_tags") != signature:
+                todo.append((key, mp3, entry.get("title"), str(entry.get("order", 0) + 1), signature))
+    if not todo:
+        return 0
+
+    log(f"Adding the cover and tags to {len(todo)} chapter MP3(s)...", None)
+
+    def tag(item):
+        key, mp3, title, track, signature = item
+        if stop_event is not None and stop_event.is_set():
+            return key, None
+        ok = secondary.tag_mp3(mp3, title=title, album=book_name, artist=author, track=track, cover_path=cover_path)
+        return key, signature if ok else None
+
+    with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) - 1))) as pool:
+        results = list(pool.map(tag, todo))
+    tagged = 0
+    with MANIFEST_LOCK:
+        for key, signature in results:
+            if signature and key in manifest:
+                manifest[key]["mp3_tags"] = signature
+                tagged += 1
+        save_manifest(output_directory, manifest)
+    if tagged < len(todo) and not (stop_event is not None and stop_event.is_set()):
+        log(f"  {len(todo) - tagged} chapter MP3(s) couldn't be tagged: {secondary.last_error}", None)
+    return tagged
+
+
 def _copy_if_changed(source, destination):
     """Copy unless an identical-looking file is already there. Returns True if copied."""
     if os.path.exists(destination):
@@ -806,6 +851,7 @@ def ensure_chapter_audio(output_directory, manifest, chapter_id, tts_voice, tts_
             with MANIFEST_LOCK:
                 current = manifest.get(chapter_id, entry)
                 current["audio_file"] = os.path.basename(mp3_path)
+                current.pop("mp3_tags", None)  # new audio has no cover/tags yet
                 if duration_ms:
                     current["audio_ms"] = duration_ms
                 manifest[chapter_id] = current
@@ -1042,6 +1088,11 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
             else:
                 log("No chapters available to build an EPUB.", done_progress)
         return
+
+    if chapters and not (stop_event is not None and stop_event.is_set()):
+        # Each chapter MP3 is a file of its own here, so it gets the cover and tags.
+        tag_chapter_mp3s(output_directory, book_name, manifest, log, author=meta_entry.get("author"),
+                         cover_path=cover_path, stop_event=stop_event)
 
     if not whole:
         return  # chapter .txt/.mp3 files are already separate; no combined text or audiobook

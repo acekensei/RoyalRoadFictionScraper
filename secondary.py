@@ -475,6 +475,45 @@ def build_audiobook(chapter_files, chapter_titles, output_path, title=None, auth
                     pass
 
 
+def tag_mp3(path, title=None, album=None, artist=None, track=None, cover_path=None):
+    """Embed cover art and tags (title / album / artist / track number) into a
+    chapter MP3 so phone players show the book's cover and keep chapters
+    grouped and in order. Audio is copied, not re-encoded. Returns True on success."""
+    work_dir = os.path.dirname(path) or "."
+    cover_file, cover_is_temp = _prepare_cover(cover_path, work_dir)
+    temp = f"{path}.{uuid.uuid4().hex[:6]}.tagging.mp3"
+    try:
+        cmd = [get_ffmpeg_path(), "-i", path]
+        if cover_file:
+            cmd += ["-i", cover_file]
+        cmd += ["-map", "0:a"]  # drops any old embedded picture
+        if cover_file:
+            cmd += ["-map", "1:v", "-c:v", "copy", "-disposition:v:0", "attached_pic",
+                    "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"]
+        cmd += ["-c:a", "copy", "-id3v2_version", "3", "-write_id3v1", "1"]
+        for key, value in (("title", title), ("album", album), ("artist", artist), ("album_artist", artist),
+                           ("track", track), ("genre", "Audiobook")):
+            if value:
+                cmd += ["-metadata", f"{key}={value}"]
+        cmd += ["-f", "mp3", temp, "-y"]
+        _run_hidden(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        os.replace(temp, path)
+        return True
+    except subprocess.CalledProcessError as e:
+        _set_error(f"FFmpeg couldn't tag {os.path.basename(path)}: {_ffmpeg_error_summary(e.stderr)}")
+        return False
+    except OSError as e:
+        _set_error(f"Couldn't save {os.path.basename(path)}: {e}")
+        return False
+    finally:
+        for f in (temp,) + ((cover_file,) if cover_is_temp else ()):
+            if f and os.path.exists(f):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+
+
 def preview_voice(voice, rate="+0%", pitch="+0Hz", text=None):
     """Narrate a short sample with the given voice settings and return the
     path of a WAV file (playable with winsound), or None on failure (see last_error)."""
