@@ -165,6 +165,7 @@ def run_scheduled_check(log=None):
             audiobook_split_hours=float(settings.get("split_hours") or 0),
             book_style=settings.get("book_style") or "whole",
             export_dir=settings.get("export_dir") or None,
+            export_audio_only=settings.get("export_what", "all") == "audio",
             event_callback=on_event,
         )
     finally:

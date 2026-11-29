@@ -166,6 +166,7 @@ class ChapterPickerDialog(ctk.CTkToplevel):
 class App(ctk.CTk):
     FORMAT_LABELS = {"epub": "EPUB", "text": "Text (+ audio)"}
     STYLE_LABELS = {"whole": "Whole book", "chapters": "Chapter by chapter", "both": "Both"}
+    EXPORT_LABELS = {"audio": "Audio only", "all": "Everything"}
     RANGE_LABELS = {"full": "All chapters", "start": "Choose a range"}
     APPEARANCE_LABELS = {"dark": "Dark", "light": "Light", "system": "System"}
     MAX_LOG_LINES = 5000
@@ -381,7 +382,20 @@ class App(ctk.CTk):
         self.export_entry.bind("<FocusOut>", lambda _e: self._save_settings())
         ctk.CTkButton(export_row, text="Browse", width=80, command=self.browse_export_folder).grid(
             row=0, column=1, padx=(8, 0))
-        self._hint(tab, "After each book, its readable files (no hidden progress files) are copied into "
+        saved_what = settings.get("export_what") if settings.get("export_what") in self.EXPORT_LABELS else "all"
+        self.export_what_var = ctk.StringVar(value=saved_what)
+        self.export_what_seg_var = ctk.StringVar(value=self.EXPORT_LABELS[saved_what])
+        what_row = ctk.CTkFrame(tab, fg_color="transparent")
+        what_row.grid(row=19, column=0, columnspan=3, sticky="w", padx=4, pady=(6, 0))
+        ctk.CTkLabel(what_row, text="Copy").grid(row=0, column=0, padx=(0, 8))
+        ctk.CTkSegmentedButton(
+            what_row, values=list(self.EXPORT_LABELS.values()), variable=self.export_what_seg_var,
+            command=lambda label: self._set_from_label(self.export_what_var, self.EXPORT_LABELS, label,
+                                                       self._save_settings),
+        ).grid(row=0, column=1)
+        self._hint(tab, "Audio only: just the .m4b audiobook (Whole book) or the chapter .mp3s (Chapter by "
+                        "chapter). Everything: also the text/EPUB files.", 20)
+        self._hint(tab, "After each book, its finished files (no hidden progress files) are copied into "
                         "<this folder>\\<book name>, chapter files in a Chapters subfolder. Only new or changed "
                         "files are copied, so Filen/Dropbox/OneDrive only upload what's new.", 18)
 
@@ -698,6 +712,7 @@ class App(ctk.CTk):
             "split_hours": self._split_hours(),
             "book_style": self.style_var.get(),
             "export_dir": self.export_entry.get().strip() or None,
+            "export_what": self.export_what_var.get(),
             "minimize_to_tray": bool(self.tray_var.get()),
         })
 
@@ -1473,6 +1488,7 @@ class App(ctk.CTk):
             split_hours=self._split_hours(),
             book_style=self.style_var.get(),
             export_dir=self.export_entry.get().strip() or None,
+            export_audio_only=self.export_what_var.get() == "audio",
         )
         self._save_settings()
         self._run_library_path = self.get_library_path()
@@ -1524,6 +1540,7 @@ class App(ctk.CTk):
                     audiobook_split_hours=options["split_hours"],
                     book_style=options["book_style"],
                     export_dir=options["export_dir"],
+                    export_audio_only=options["export_audio_only"],
                     event_callback=self._on_event,
                     **common,
                 )

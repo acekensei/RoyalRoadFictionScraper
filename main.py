@@ -530,18 +530,26 @@ def _copy_if_changed(source, destination):
     return True
 
 
-def export_book(output_directory, export_dir, safe_book_name, manifest, output_format, book_style, log):
-    """Copy the finished, readable files (no progress/cache files) into
+def export_book(output_directory, export_dir, safe_book_name, manifest, output_format, book_style, log,
+                audio_only=False):
+    """Copy the finished files (no progress/cache files) into
     <export_dir>/<book name>/ - e.g. a Filen/Dropbox/OneDrive sync folder.
     Whole-book files go in the book folder, chapter files in its Chapters
-    subfolder. Only new or changed files are copied, so a sync app only
-    uploads what's new. Returns the number of files copied."""
+    subfolder. With audio_only, only the .m4b audiobook (whole book) and the
+    chapter .mp3s are copied - no .txt/.epub. Only new or changed files are
+    copied, so a sync app only uploads what's new. Returns the number copied."""
     if not export_dir:
+        return 0
+    if audio_only and output_format != "text":
+        log("Note: 'copy audio only' is on, but EPUB downloads have no audio - nothing copied. "
+            "Use the Text (+ audio) format to make audio.", None)
         return 0
     destination = os.path.join(export_dir, safe_book_name)
     files = []  # (source, destination)
     if book_style in ("whole", "both"):
         whole = [f"{safe_book_name}.epub"] if output_format == "epub" else [f"{safe_book_name}.txt"]
+        if audio_only:
+            whole = []
         if output_format == "text":
             pattern = re.compile(re.escape(safe_book_name) + r"( - Part \d+)?\.m4b$")
             whole += [n for n in os.listdir(output_directory) if pattern.fullmatch(n)]
@@ -554,7 +562,7 @@ def export_book(output_directory, export_dir, safe_book_name, manifest, output_f
                 names = [(os.path.join(CHAPTERS_DIRNAME, entry["chapter_epub"]), entry["chapter_epub"])] \
                     if entry.get("chapter_epub") else []
             else:
-                names = [(entry["file"], entry["file"])]
+                names = [] if audio_only else [(entry["file"], entry["file"])]
                 if entry.get("audio_file"):
                     names.append((entry["audio_file"], entry["audio_file"]))
             files += [(os.path.join(output_directory, src), os.path.join(destination, CHAPTERS_DIRNAME, dst))
@@ -1184,7 +1192,7 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
                        base_output_path=None, stop_event=None,
                        tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
                        retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0,
-                       book_style="whole", export_dir=None):
+                       book_style="whole", export_dir=None, export_audio_only=False):
     """Download one fiction. Returns True if it finished (every requested
     chapter was processed), False if it failed, was stopped, or was cut short.
 
@@ -1432,7 +1440,8 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
                   audiobook_split_hours=audiobook_split_hours, stop_event=stop_event, book_style=book_style)
     if export_dir:
         try:
-            export_book(output_directory, export_dir, safe_book_name, manifest, output_format, book_style, log)
+            export_book(output_directory, export_dir, safe_book_name, manifest, output_format, book_style, log,
+                        audio_only=export_audio_only)
         except OSError as e:
             log(f"Warning: couldn't copy files to {export_dir}: {e}")
 
@@ -1452,7 +1461,7 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
                     base_output_path=None, stop_event=None,
                     tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
                     retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0,
-                       book_style="whole", export_dir=None):
+                       book_style="whole", export_dir=None, export_audio_only=False):
     """Download a list of fictions sequentially, prefixing log lines with queue position.
 
     Events (see download_chapters) are passed through with `position`/`queue_total`
@@ -1514,6 +1523,7 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
                 audiobook_split_hours=audiobook_split_hours,
                 book_style=book_style,
                 export_dir=export_dir,
+                export_audio_only=export_audio_only,
             )
         except Exception as e:
             ok = False
@@ -1572,6 +1582,8 @@ if __name__ == "__main__":
     parser.add_argument("--copy-to", default=None, metavar="FOLDER",
                          help="Also copy the finished files into FOLDER/<book name>/ (e.g. a Filen or Dropbox "
                               "sync folder). Only new/changed files are copied.")
+    parser.add_argument("--copy-audio-only", action="store_true",
+                         help="With --copy-to: copy only the audio (.m4b audiobook / chapter .mp3s), no text or EPUB.")
     parser.add_argument("--split-hours", type=float, default=0,
                          help="Split the audiobook into parts of at most this many hours (default: one file).")
     parser.add_argument("--start-chapter", default=None, metavar="N_OR_URL",
@@ -1632,6 +1644,7 @@ if __name__ == "__main__":
             audiobook_split_hours=args.split_hours,
             book_style=args.book_files,
             export_dir=args.copy_to,
+            export_audio_only=args.copy_audio_only,
             ffmpeg_dir=args.ffmpeg_dir,
             retry_locked=args.retry_locked,
         )
