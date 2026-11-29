@@ -165,6 +165,7 @@ class ChapterPickerDialog(ctk.CTkToplevel):
 
 class App(ctk.CTk):
     FORMAT_LABELS = {"epub": "EPUB", "text": "Text (+ audio)"}
+    STYLE_LABELS = {"whole": "Whole book", "chapters": "Chapter by chapter", "both": "Both"}
     RANGE_LABELS = {"full": "All chapters", "start": "Choose a range"}
     APPEARANCE_LABELS = {"dark": "Dark", "light": "Light", "system": "System"}
     MAX_LOG_LINES = 5000
@@ -356,6 +357,33 @@ class App(ctk.CTk):
         self.fetch_end_button.grid(row=1, column=2, padx=(8, 0), pady=(6, 0))
         self._hint(tab, "Already-downloaded chapters are always skipped, so a full download "
                         "of a book you have only fetches what's new.", 12)
+
+        self._field_label(tab, "Book files", 13)
+        saved_style = settings.get("book_style") if settings.get("book_style") in self.STYLE_LABELS else "whole"
+        self.style_var = ctk.StringVar(value=saved_style)
+        self.style_seg_var = ctk.StringVar(value=self.STYLE_LABELS[saved_style])
+        ctk.CTkSegmentedButton(
+            tab, values=list(self.STYLE_LABELS.values()), variable=self.style_seg_var,
+            command=lambda label: self._set_from_label(self.style_var, self.STYLE_LABELS, label, self._save_settings),
+        ).grid(row=14, column=0, columnspan=3, sticky="w", padx=4)
+        self._hint(tab, "Whole book: one EPUB (or one .m4b audiobook). Chapter by chapter: every chapter is its "
+                        "own file (a small EPUB each, or each chapter's .txt and .mp3) - new chapters arrive as new "
+                        "files, nothing is rebuilt.", 15)
+
+        self._field_label(tab, "Also copy finished files to", 16)
+        export_row = ctk.CTkFrame(tab, fg_color="transparent")
+        export_row.grid(row=17, column=0, columnspan=3, sticky="ew", padx=4)
+        export_row.grid_columnconfigure(0, weight=1)
+        self.export_entry = ctk.CTkEntry(export_row, placeholder_text="Optional - e.g. your Filen sync folder")
+        self.export_entry.grid(row=0, column=0, sticky="ew")
+        if settings.get("export_dir"):
+            self.export_entry.insert(0, settings["export_dir"])
+        self.export_entry.bind("<FocusOut>", lambda _e: self._save_settings())
+        ctk.CTkButton(export_row, text="Browse", width=80, command=self.browse_export_folder).grid(
+            row=0, column=1, padx=(8, 0))
+        self._hint(tab, "After each book, its readable files (no hidden progress files) are copied into "
+                        "<this folder>\\<book name>, chapter files in a Chapters subfolder. Only new or changed "
+                        "files are copied, so Filen/Dropbox/OneDrive only upload what's new.", 18)
 
     def _build_audio_tab(self, tab, settings):
         self.tts_var = ctk.BooleanVar(value=bool(settings.get("tts")))
@@ -668,6 +696,8 @@ class App(ctk.CTk):
             "appearance": appearance,
             "notifications": {key: var.get() for key, var in self.notify_vars.items()},
             "split_hours": self._split_hours(),
+            "book_style": self.style_var.get(),
+            "export_dir": self.export_entry.get().strip() or None,
             "minimize_to_tray": bool(self.tray_var.get()),
         })
 
@@ -757,6 +787,13 @@ class App(ctk.CTk):
         if folder:
             self.path_entry.delete(0, "end")
             self.path_entry.insert(0, folder)
+            self._save_settings()
+
+    def browse_export_folder(self):
+        folder = filedialog.askdirectory(title="Choose a folder to copy finished books into (e.g. your Filen sync folder)")
+        if folder:
+            self.export_entry.delete(0, "end")
+            self.export_entry.insert(0, folder)
             self._save_settings()
 
     def browse_ffmpeg_dir(self):
@@ -1434,6 +1471,8 @@ class App(ctk.CTk):
             book_name=self.book_name_var.get().strip() or None,
             end_at=end_at or None,
             split_hours=self._split_hours(),
+            book_style=self.style_var.get(),
+            export_dir=self.export_entry.get().strip() or None,
         )
         self._save_settings()
         self._run_library_path = self.get_library_path()
@@ -1483,6 +1522,8 @@ class App(ctk.CTk):
                     end_at=options["end_at"],
                     retry_locked=options["retry_locked"],
                     audiobook_split_hours=options["split_hours"],
+                    book_style=options["book_style"],
+                    export_dir=options["export_dir"],
                     event_callback=self._on_event,
                     **common,
                 )

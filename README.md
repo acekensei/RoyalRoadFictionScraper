@@ -13,6 +13,8 @@ This Python tool downloads RoyalRoad fictions and saves them locally as a single
 - Automatically retries network errors, rate-limiting (HTTP 429/5xx) and Cloudflare challenges with backoff, and stops a fiction (keeping what it has) if several chapters in a row fail instead of hammering the site.
 - Keeps chapter text even when an author doesn't use normal paragraphs (line breaks or `<div>`s), and keeps image-only chapters.
 - Detects chapters that appear to be patron-only/removed instead of saving empty content, and re-checks them automatically after 3 days (or on demand).
+- **Whole book or chapter by chapter**: get one combined book, one file per chapter (a small EPUB each - tagged as a series so reading apps group and order them - or each chapter's `.txt`/`.mp3`), or both. Chapter by chapter, new chapters simply arrive as new files.
+- **Copy finished files to one folder** - e.g. a Filen, Dropbox or OneDrive sync folder - to read on your phone. Only the readable files are copied, into `<folder>\<book name>\`, and only when new or changed, so the sync app only uploads what's new.
 - **Chapter range**: download everything, or only from/to specific chapters (by number or chapter URL).
 - **Batch/queue downloads**: pass multiple fiction URLs (CLI flag, a queue file, or the GUI) to download them one after another. If the app is closed mid-queue, it offers to resume next time; after a run with problems, one click retries just those fictions.
 - **Library tracking**: a list of the fictions you follow, with covers, chapter counts and "N new" badges; update one or all of them, or have them checked automatically every day (Windows Task Scheduler) with a notification when new chapters arrive.
@@ -48,6 +50,7 @@ python main.py <url> --start-chapter 50                      # skip everything b
 python main.py <url> --start-chapter "https://www.royalroad.com/fiction/12345/.../chapter/98765/..."
 python main.py <url> --start-chapter 50 --end-chapter 80     # only chapters 50-80
 python main.py <url> --format text --tts --split-hours 20    # audiobook in parts of at most 20 hours
+python main.py <url> --book-files chapters --copy-to "C:\Users\me\Filen\Books"  # one EPUB per chapter, copied to a sync folder
 python main.py --queue-file urls.txt --format epub          # batch download from a file, one URL per line
 python main.py --add-to-library <url>                        # track a fiction for later
 python main.py --check-library --format epub                 # (re)download every tracked fiction
@@ -76,7 +79,7 @@ python gui.py
 ```
 Settings are on tabs on the left; the right side shows what's happening (current book and chapter, counts, progress bars, and a color-coded activity log).
 
-- **Download**: paste one or more fiction URLs (one per line), choose where to save, and pick EPUB or Text. Choose "All chapters", or "Choose a range" and fill in **From** and/or **To** - type a chapter number, or click **Pick...** (with exactly one URL in the box) to open a searchable picker of the fiction's real chapters.
+- **Download**: paste one or more fiction URLs (one per line), choose where to save, and pick EPUB or Text. Choose "All chapters", or "Choose a range" and fill in **From** and/or **To** - type a chapter number, or click **Pick...** (with exactly one URL in the box) to open a searchable picker of the fiction's real chapters. Under **Book files**, choose **Whole book**, **Chapter by chapter** or **Both**, and optionally set **Also copy finished files to** - e.g. the folder your Filen desktop app syncs - to get the books onto your phone automatically (scheduled library checks use it too).
 - **Audio**: with the Text format, turn on narration and pick a voice, speed and pitch (**Preview** plays a sample; **More voices...** loads every voice Microsoft offers). Optionally split the audiobook into parts of at most N hours. FFmpeg is found automatically (including winget installs); set its folder only if it isn't.
 - **Library**: your followed fictions as cards (cover, author, chapters downloaded, "N new" badge). **Check for new chapters** looks without downloading; **Update** downloads one; **Download all new chapters** does them all. Under **Automatic checks**, turn on "Every day at" with one or more times (e.g. `08:00, 20:00`) and press **Save**: Windows Task Scheduler then runs a hidden check even while the app is closed (the PC must be on), using your saved settings, and shows one notification listing the new chapters. Results go to `library_schedule.log` next to the app.
 - **Patreon**: session cookie, book name and scheduled checks (see below).
@@ -88,6 +91,7 @@ The app creates a folder named after each fiction (in the chosen output folder, 
 - `<Fiction Name>.epub`, with cover/author/description if available (EPUB mode), or
 - one numbered `.txt` file per chapter, a combined `<Fiction Name>.txt`, and (if narration was enabled) one `.mp3` per chapter plus `<Fiction Name>.m4b` - or `<Fiction Name> - Part 1.m4b`, `Part 2`, ... when splitting is on (Text mode).
 - `cover.jpg`, the fiction's cover (also embedded in the EPUB/audiobook and shown in the library).
+- With **Chapter by chapter** in EPUB format, a `Chapters` folder with one EPUB per chapter (`0031 - 30. Chapter Title.epub`). With Text format the chapter `.txt`/`.mp3` files above already are the per-chapter files; the combined `.txt` and `.m4b` are only made for **Whole book**/**Both**.
 
 Hidden files keep track of progress between runs - don't delete them if you want to resume without re-fetching everything: `.manifest.json` (which chapters are done), `.chapter_cache` (EPUB mode) and `.audiobook_cache` (each chapter ready for the audiobook; deleting it just makes the next audiobook build slower).
 

@@ -163,6 +163,8 @@ def run_scheduled_check(log=None):
             tts_pitch=settings.get("pitch") if tts else None,
             ffmpeg_dir=settings.get("ffmpeg_dir") if tts else None,
             audiobook_split_hours=float(settings.get("split_hours") or 0),
+            book_style=settings.get("book_style") or "whole",
+            export_dir=settings.get("export_dir") or None,
             event_callback=on_event,
         )
     finally:

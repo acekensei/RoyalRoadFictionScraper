@@ -4,6 +4,7 @@ import json
 import html
 import time
 import random
+import shutil
 import threading
 from urllib.parse import urlparse
 import requests
@@ -442,6 +443,135 @@ def build_combined_epub(output_directory, cache_dir, safe_book_name, book_name, 
     return epub_path
 
 
+BOOK_STYLES = ("whole", "chapters", "both")  # one combined book / one file per chapter / both
+CHAPTERS_DIRNAME = "Chapters"
+
+
+def _chapter_stem(order, title):
+    """'0031 - 30. Lost in Deep Water 1-8' - sorts in reading order everywhere."""
+    clean = sanitize_filename(str(title).replace("/", "-").replace("\\", "-"),
+                              max_length=CHAPTER_NAME_MAX_LENGTH, fallback="Chapter")
+    return f"{order + 1:04d} - {clean}"
+
+
+def build_chapter_epubs(output_directory, cache_dir, safe_book_name, book_name, manifest, log,
+                        author=None, cover_path=None):
+    """One small EPUB per chapter in <book>/Chapters, for reading chapter by
+    chapter (e.g. synced to a phone). Each is tagged as part of a series
+    (calibre:series / series_index) so readers group and order them. Only
+    chapters without one yet are built. Returns how many were made."""
+    out_dir = os.path.join(output_directory, CHAPTERS_DIRNAME)
+    os.makedirs(out_dir, exist_ok=True)
+    with MANIFEST_LOCK:
+        entries = sorted(((k, dict(e)) for k, e in manifest.items()
+                          if k != META_KEY and e.get("status") == "ok" and e.get("file", "").endswith(".html")),
+                         key=lambda item: item[1]["order"])
+    cover_bytes = None
+    if cover_path and os.path.exists(cover_path):
+        with open(cover_path, "rb") as f:
+            cover_bytes = f.read()
+
+    made = 0
+    for key, entry in entries:
+        name = _chapter_stem(entry["order"], entry["title"]) + ".epub"
+        path = os.path.join(out_dir, name)
+        if entry.get("chapter_epub") == name and os.path.exists(path):
+            continue
+        cache_path = os.path.join(cache_dir, entry["file"])
+        if not os.path.exists(cache_path):
+            continue
+        with open(cache_path, "r", encoding="utf-8") as f:
+            content_html = f.read()
+
+        number = entry["order"] + 1
+        book = epub.EpubBook()
+        book.set_identifier(f"{safe_book_name}-chapter-{number:04d}")
+        book.set_title(f"{book_name} - {entry['title']}")
+        book.set_language("en")
+        if author:
+            book.add_author(author)
+        book.add_metadata(None, "meta", "", {"name": "calibre:series", "content": book_name})
+        book.add_metadata(None, "meta", "", {"name": "calibre:series_index", "content": str(number)})
+        spine = []
+        if cover_bytes:
+            book.set_cover(os.path.basename(cover_path), cover_bytes)
+            spine.append("cover")
+        chapter_item = epub.EpubHtml(title=entry["title"], file_name="chapter.xhtml", lang="en")
+        chapter_item.content = f"<h1>{html.escape(entry['title'])}</h1>{content_html}"
+        book.add_item(chapter_item)
+        spine.append(chapter_item)
+        book.toc = [chapter_item]
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+        book.spine = spine
+        epub.write_epub(path, book, {})
+
+        with MANIFEST_LOCK:
+            if key in manifest:
+                manifest[key]["chapter_epub"] = name
+        made += 1
+    if made:
+        with MANIFEST_LOCK:
+            save_manifest(output_directory, manifest)
+        log(f"Saved {made} chapter EPUB(s) in {out_dir}", None)
+    return made
+
+
+def _copy_if_changed(source, destination):
+    """Copy unless an identical-looking file is already there. Returns True if copied."""
+    if os.path.exists(destination):
+        src, dst = os.stat(source), os.stat(destination)
+        if src.st_size == dst.st_size and src.st_mtime <= dst.st_mtime + 2:
+            return False
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    temp = destination + ".copying"
+    shutil.copy2(source, temp)
+    os.replace(temp, destination)
+    return True
+
+
+def export_book(output_directory, export_dir, safe_book_name, manifest, output_format, book_style, log):
+    """Copy the finished, readable files (no progress/cache files) into
+    <export_dir>/<book name>/ - e.g. a Filen/Dropbox/OneDrive sync folder.
+    Whole-book files go in the book folder, chapter files in its Chapters
+    subfolder. Only new or changed files are copied, so a sync app only
+    uploads what's new. Returns the number of files copied."""
+    if not export_dir:
+        return 0
+    destination = os.path.join(export_dir, safe_book_name)
+    files = []  # (source, destination)
+    if book_style in ("whole", "both"):
+        whole = [f"{safe_book_name}.epub"] if output_format == "epub" else [f"{safe_book_name}.txt"]
+        if output_format == "text":
+            pattern = re.compile(re.escape(safe_book_name) + r"( - Part \d+)?\.m4b$")
+            whole += [n for n in os.listdir(output_directory) if pattern.fullmatch(n)]
+        files += [(os.path.join(output_directory, n), os.path.join(destination, n)) for n in whole]
+    if book_style in ("chapters", "both"):
+        with MANIFEST_LOCK:
+            entries = [dict(e) for k, e in manifest.items() if k != META_KEY and e.get("status") == "ok"]
+        for entry in entries:
+            if output_format == "epub":
+                names = [(os.path.join(CHAPTERS_DIRNAME, entry["chapter_epub"]), entry["chapter_epub"])] \
+                    if entry.get("chapter_epub") else []
+            else:
+                names = [(entry["file"], entry["file"])]
+                if entry.get("audio_file"):
+                    names.append((entry["audio_file"], entry["audio_file"]))
+            files += [(os.path.join(output_directory, src), os.path.join(destination, CHAPTERS_DIRNAME, dst))
+                      for src, dst in names]
+
+    copied = 0
+    for source, target in files:
+        if os.path.exists(source):
+            try:
+                copied += _copy_if_changed(source, target)
+            except OSError as e:
+                log(f"Warning: couldn't copy {os.path.basename(source)} to {destination}: {e}", None)
+    if copied:
+        log(f"Copied {copied} new/updated file(s) to {destination}", None)
+    return copied
+
+
 def build_combined_text(output_directory, safe_book_name, book_name, manifest):
     """(Re)assemble a single full-novel .txt file from every downloaded chapter."""
     ok_entries = [
@@ -875,22 +1005,38 @@ def build_audiobooks(output_directory, safe_book_name, book_name, manifest, log,
 
 def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
                   enable_tts, log, stopped_early=False, cover_path=None, audio_from_order=None,
-                  audiobook_split_hours=0, stop_event=None):
-    """Assemble the combined EPUB, or the combined .txt plus (with TTS) the .m4b
-    audiobook(s). `audio_from_order` leaves chapters before that order out of the audiobook."""
+                  audiobook_split_hours=0, stop_event=None, book_style="whole"):
+    """Assemble the finished files. book_style "whole": the combined EPUB, or
+    the combined .txt plus (with TTS) the .m4b audiobook(s); "chapters": one
+    EPUB per chapter (EPUB format - text chapters and their MP3s already are
+    separate files) and no combined book; "both": everything.
+    `audio_from_order` leaves chapters before that order out of the audiobook."""
     meta_entry = manifest.get(META_KEY, {})
     done_progress = 1.0 if not stopped_early else None
+    whole = book_style in ("whole", "both")
+    chapters = book_style in ("chapters", "both")
+    if cover_path is None:
+        cover_file = meta_entry.get("cover_file")
+        candidate = os.path.join(output_directory, cover_file) if cover_file else None
+        cover_path = candidate if candidate and os.path.exists(candidate) else None
 
     if output_format == "epub":
-        epub_path = build_combined_epub(
-            output_directory, cache_dir, safe_book_name, book_name, manifest,
-            author=meta_entry.get("author"), description=meta_entry.get("description"), cover_path=cover_path,
-        )
-        if epub_path:
-            log(f"Saved combined EPUB: {epub_path}", done_progress)
-        else:
-            log("No chapters available to build an EPUB.", done_progress)
+        if chapters:
+            build_chapter_epubs(output_directory, cache_dir, safe_book_name, book_name, manifest, log,
+                                author=meta_entry.get("author"), cover_path=cover_path)
+        if whole:
+            epub_path = build_combined_epub(
+                output_directory, cache_dir, safe_book_name, book_name, manifest,
+                author=meta_entry.get("author"), description=meta_entry.get("description"), cover_path=cover_path,
+            )
+            if epub_path:
+                log(f"Saved combined EPUB: {epub_path}", done_progress)
+            else:
+                log("No chapters available to build an EPUB.", done_progress)
         return
+
+    if not whole:
+        return  # chapter .txt/.mp3 files are already separate; no combined text or audiobook
 
     text_path = build_combined_text(output_directory, safe_book_name, book_name, manifest)
     if text_path:
@@ -902,10 +1048,6 @@ def finalize_book(output_directory, cache_dir, safe_book_name, book_name, manife
         log("Stopped - the audiobook will be updated on the next run.", None)
         return
 
-    if cover_path is None:
-        cover_file = meta_entry.get("cover_file")
-        candidate = os.path.join(output_directory, cover_file) if cover_file else None
-        cover_path = candidate if candidate and os.path.exists(candidate) else None
     build_audiobooks(output_directory, safe_book_name, book_name, manifest, log, cover_path=cover_path,
                      split_hours=audiobook_split_hours, audio_from_order=audio_from_order,
                      done_progress=done_progress, stop_event=stop_event)
@@ -1041,7 +1183,8 @@ class _BackgroundNarrator:
 def download_chapters(fiction, output_format="epub", enable_tts=False, status_callback=None,
                        base_output_path=None, stop_event=None,
                        tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
-                       retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0):
+                       retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0,
+                       book_style="whole", export_dir=None):
     """Download one fiction. Returns True if it finished (every requested
     chapter was processed), False if it failed, was stopped, or was cut short.
 
@@ -1286,7 +1429,12 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
 
     finalize_book(output_directory, cache_dir, safe_book_name, book_name, manifest, output_format,
                   narrate, log, stopped_early=stopped_early, cover_path=cover_path,
-                  audiobook_split_hours=audiobook_split_hours, stop_event=stop_event)
+                  audiobook_split_hours=audiobook_split_hours, stop_event=stop_event, book_style=book_style)
+    if export_dir:
+        try:
+            export_book(output_directory, export_dir, safe_book_name, manifest, output_format, book_style, log)
+        except OSError as e:
+            log(f"Warning: couldn't copy files to {export_dir}: {e}")
 
     with MANIFEST_LOCK:
         downloaded = sum(1 for k, e in manifest.items() if k != META_KEY and e.get("status") == "ok")
@@ -1303,7 +1451,8 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
 def download_queue(urls, output_format="epub", enable_tts=False, status_callback=None,
                     base_output_path=None, stop_event=None,
                     tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
-                    retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0):
+                    retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0,
+                       book_style="whole", export_dir=None):
     """Download a list of fictions sequentially, prefixing log lines with queue position.
 
     Events (see download_chapters) are passed through with `position`/`queue_total`
@@ -1363,6 +1512,8 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
                 event_callback=tracking_event if event_callback else None,
                 end_at=end_at,
                 audiobook_split_hours=audiobook_split_hours,
+                book_style=book_style,
+                export_dir=export_dir,
             )
         except Exception as e:
             ok = False
@@ -1415,6 +1566,12 @@ if __name__ == "__main__":
                          help="Folder containing ffmpeg/ffprobe, if they aren't on your PATH.")
     parser.add_argument("--end-chapter", default=None, metavar="N_OR_URL",
                          help="Stop after this chapter (1-based number or chapter URL). Default: the latest chapter.")
+    parser.add_argument("--book-files", choices=["whole", "chapters", "both"], default="whole",
+                         help="whole: one combined book (default); chapters: one file per chapter "
+                              "(a small EPUB each, or the chapter .txt/.mp3); both.")
+    parser.add_argument("--copy-to", default=None, metavar="FOLDER",
+                         help="Also copy the finished files into FOLDER/<book name>/ (e.g. a Filen or Dropbox "
+                              "sync folder). Only new/changed files are copied.")
     parser.add_argument("--split-hours", type=float, default=0,
                          help="Split the audiobook into parts of at most this many hours (default: one file).")
     parser.add_argument("--start-chapter", default=None, metavar="N_OR_URL",
@@ -1473,6 +1630,8 @@ if __name__ == "__main__":
             start_from=args.start_chapter,
             end_at=args.end_chapter,
             audiobook_split_hours=args.split_hours,
+            book_style=args.book_files,
+            export_dir=args.copy_to,
             ffmpeg_dir=args.ffmpeg_dir,
             retry_locked=args.retry_locked,
         )
