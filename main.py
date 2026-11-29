@@ -935,6 +935,8 @@ class _BackgroundNarrator:
         self.book_name, self.total, self.stop_event = book_name, total, stop_event
         self.queue = queue.Queue()
         self.pending = 0
+        self.queued_chapters = 0    # distinct chapters submitted (for "Making audio: X of Y")
+        self.finished_chapters = 0  # chapters done with, whatever the outcome
         self._lock = threading.Lock()
         # Adaptive limit on concurrent chapters (lowered on rate limiting).
         self._slots = threading.Condition()
@@ -947,6 +949,8 @@ class _BackgroundNarrator:
     def submit(self, chapter_id, title, number, retried=False):
         with self._lock:
             self.pending += 1
+            if not retried:
+                self.queued_chapters += 1
         self.queue.put((chapter_id, title, number, retried))
 
     def _acquire_slot(self):
@@ -981,11 +985,18 @@ class _BackgroundNarrator:
                          f"retrying '{title}' in {RATE_LIMIT_RETRY_DELAY}s...")
                 if not _sleep(RATE_LIMIT_RETRY_DELAY, self.stop_event):
                     self.submit(chapter_id, title, number, retried=True)
-                return
+                    return True  # re-queued, not finished yet
+                return False
             with self._lock:
                 self.counts["audio_failed"] += 1
             self.emit("audio_failed", book=self.book_name, chapter=title, number=number,
                       total=self.total, reason=result)
+        return False
+
+    def _report_progress(self):
+        with self._lock:
+            done, queued = self.finished_chapters, self.queued_chapters
+        self.emit("audio_progress", book=self.book_name, done=done, queued=queued)
 
     def _run(self):
         while True:
@@ -993,20 +1004,29 @@ class _BackgroundNarrator:
             if item is None:
                 return
             chapter_id, title, number, retried = item
+            requeued = False
             try:
                 if self.stop_event and self.stop_event.is_set():
                     continue  # stopping: leave the rest for the next run
-                self._narrate(chapter_id, title, number, retried)
+                requeued = self._narrate(chapter_id, title, number, retried)
             except Exception as e:
                 self.log(f"  Audio failed for '{title}': {e}")
             finally:
                 with self._lock:
                     self.pending -= 1
+                    if not requeued:
+                        self.finished_chapters += 1
+                if not (self.stop_event and self.stop_event.is_set()):
+                    self._report_progress()
 
     def finish(self):
         """Wait for every submitted chapter (including rate-limit retries), or until Stop."""
         if self.pending and not (self.stop_event and self.stop_event.is_set()):
-            self.log(f"Downloads done - waiting for narration of {self.pending} chapter(s) to finish...")
+            self.log(f"All chapters downloaded - making audio for the remaining {self.pending} chapter(s)...")
+            with self._lock:
+                done, queued = self.finished_chapters, self.queued_chapters
+            # Tells the app the download part is over, so it can show audio progress instead.
+            self.emit("audio_phase", book=self.book_name, done=done, queued=queued)
         # A retry can be re-queued while we wait, so only send the stop
         # markers once nothing is pending any more.
         while self.pending > 0 and not (self.stop_event and self.stop_event.is_set()):

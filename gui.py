@@ -1222,7 +1222,17 @@ class App(ctk.CTk):
         queue = ""
         if (info.get("queue_total") or 0) > 1:
             queue = f"Book {info.get('position')} of {info['queue_total']}  ·  "
+        if kind in ("audio_phase", "audio_progress"):
+            if kind == "audio_phase":
+                self._audio_phase = True
+                self.start_button.configure(text="Making audio...")
+            if getattr(self, "_audio_phase", False) and info.get("queued"):
+                done, queued = info.get("done", 0), info["queued"]
+                self.status_detail.configure(text=f"{queue}Making audio: {done} of {queued} chapters done")
+                self.progress_bar.set(done / queued)
         if kind == "book_started":
+            self._audio_phase = False
+            self.start_button.configure(text="Downloading...")
             self.status_title.configure(text=info.get("book") or "Downloading")
             self.status_detail.configure(text=f"{queue}{info.get('total')} chapters")
             self._last_folder = info.get("folder")
@@ -1239,6 +1249,7 @@ class App(ctk.CTk):
             if kind == "book_failed":
                 self._pending_done(info.get("url"))
         elif kind == "book_done":
+            self._audio_phase = False
             if info.get("finished"):
                 self.status_detail.configure(text=f"{queue}Finished")
                 self._pending_done(info.get("url"))
@@ -1503,6 +1514,10 @@ class App(ctk.CTk):
 
     def _update_ui(self, message, progress, total):
         self.log(message)
+        body = QUEUE_PREFIX_RE.sub("", message)
+        if body.startswith(("Preparing ", "Assembling audiobook")):
+            self.status_detail.configure(text="Building the audiobook...")
+            self._update_tray_title()
         if progress is None:
             return
 
