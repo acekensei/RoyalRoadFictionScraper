@@ -194,19 +194,34 @@ def split_text(text, limit):
     return chunks
 
 # Convert text chunk to speech
-# Hard limit for one narration piece. Normally ~30-90s; a connection to
-# Microsoft can go silent and never finish (edge-tts's own receive timeout
-# didn't catch it: two pieces hung for 20+ minutes and stalled a whole book),
-# so a piece that takes longer is abandoned and retried.
-PIECE_TIMEOUT = 240
+# A connection to Microsoft can go silent and never finish (edge-tts's own
+# receive timeout didn't catch it: two pieces hung for 20+ minutes and stalled
+# a whole book). If no audio arrives for this long, the piece is abandoned and
+# retried. It's measured between pieces of audio, not over the whole piece, so
+# a slow piece that's still sending (some take ~90s) isn't cut off.
+STALL_TIMEOUT = 60
 
 
 async def amain(text: str, file_name: str, voice: str, rate: str, pitch: str) -> None:
     communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+    stream = communicate.stream()
     try:
-        await asyncio.wait_for(communicate.save(file_name), timeout=PIECE_TIMEOUT)
-    except asyncio.TimeoutError:
-        raise TimeoutError(f"Microsoft's speech service stopped responding (no audio after {PIECE_TIMEOUT}s)")
+        with open(file_name, "wb") as f:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(stream.__anext__(), timeout=STALL_TIMEOUT)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    raise TimeoutError(f"Microsoft's speech service stopped sending audio "
+                                       f"(nothing for {STALL_TIMEOUT}s)")
+                if chunk.get("type") == "audio":
+                    f.write(chunk["data"])
+    finally:
+        try:
+            await stream.aclose()
+        except Exception:
+            pass
 
 # Retry logic for each chunk conversion
 TTS_CONCURRENCY = 3  # chunks narrated in parallel per chapter (more risks Microsoft rate limits)
