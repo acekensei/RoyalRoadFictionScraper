@@ -884,9 +884,13 @@ class App(ctk.CTk):
         if not urls:
             self.log("The library is empty - add some links first.")
             return
+        if self._running and not self.stop_event.is_set():
+            # A download is running: add the library to it so it continues by itself.
+            self.add_to_running_queue(urls)
+            return
         self.set_queued_urls(urls)
         self.tabs.set("Download")
-        self.log(f"Loaded {len(urls)} URL(s) from the library into the queue.")
+        self.log(f"Loaded {len(urls)} URL(s) from the library into the queue - press Start download.")
 
     def check_library_for_updates(self):
         urls = library.get_library_urls(self.get_library_path())
@@ -898,7 +902,9 @@ class App(ctk.CTk):
     def _start_with(self, urls, message=None, retry_locked=False):
         """Queue exactly these URLs (whole fictions) and start."""
         if self._running:
-            self.log("A download is already running - wait for it to finish or press Stop.")
+            if message:
+                self.log(message)
+            self.add_to_running_queue(urls)
             return
         self.set_queued_urls(urls)
         self.range_var.set("full")
@@ -1277,14 +1283,12 @@ class App(ctk.CTk):
         if kind in ("audio_phase", "audio_progress"):
             if kind == "audio_phase":
                 self._audio_phase = True
-                self.start_button.configure(text="Making audio...")
             if getattr(self, "_audio_phase", False) and info.get("queued"):
                 done, queued = info.get("done", 0), info["queued"]
                 self.status_detail.configure(text=f"{queue}Making audio: {done} of {queued} chapters done")
                 self.progress_bar.set(done / queued)
         if kind == "book_started":
             self._audio_phase = False
-            self.start_button.configure(text="Downloading...")
             self.status_title.configure(text=info.get("book") or "Downloading")
             self.status_detail.configure(text=f"{queue}{info.get('total')} chapters")
             self._last_folder = info.get("folder")
@@ -1434,8 +1438,8 @@ class App(ctk.CTk):
     # ---------- running ----------
 
     def start_download_thread(self, force_retry_locked=False):
-        if self._running:
-            self.log("A download is already running.")
+        if self._running:  # the button reads "Add to queue" while a download runs
+            self.add_to_running_queue(self.get_queued_urls())
             return
         other = app_settings.other_download_running()
         if other:
@@ -1500,7 +1504,16 @@ class App(ctk.CTk):
         self._running = True
         self._problem_urls = []
         self.retry_button.grid_remove()
-        self.start_button.configure(state="disabled", text="Downloading...")
+        # Books can be added while this runs (see add_to_running_queue).
+        royalroad = [u for u in urls if not main_patreon.is_patreon_url(u)]
+        patreon = [u for u in urls if main_patreon.is_patreon_url(u)]
+        self._queue_lock = threading.Lock()
+        self._rr_queue = main.GrowingQueue(royalroad)
+        self._patreon_queue = main.GrowingQueue(patreon)
+        self._queued_keys = {library._key(u) for u in urls}
+        self._run_patreon_cookie = patreon_cookie
+        self._accepting = True
+        self.start_button.configure(state="normal", text="Add to queue")
         self.stop_button.configure(state="normal")
         self.progress_bar.set(0)
         self.overall_progress_bar.set(0)
@@ -1519,43 +1532,66 @@ class App(ctk.CTk):
                  "anything unfinished is picked up next run)")
         self.stop_event.set()
         self.stop_button.configure(state="disabled")
+        self.start_button.configure(state="disabled", text="Stopping...")
         self.status_title.configure(text="Stopping...")
         self._update_tray_title()
 
     def run_download(self, urls, start_from, patreon_cookie, options):
+        """Work through the RoyalRoad queue, then Patreon, in rounds: books
+        added while a round runs join it; books added after a round has
+        finished (its queue is closed) start a new round."""
         common = options["common"]
         completed = False
+        first_round = True
         try:
             self.update_status_from_thread(f"Starting download for {len(urls)} URL(s)...", None, len(urls))
-            patreon_urls = [url for url in urls if main_patreon.is_patreon_url(url)]
-            royalroad_urls = [url for url in urls if not main_patreon.is_patreon_url(url)]
+            while not self.stop_event.is_set():
+                with self._queue_lock:
+                    rr_queue, patreon_queue = self._rr_queue, self._patreon_queue
+                worked = False
 
-            if royalroad_urls:
-                main.download_queue(
-                    royalroad_urls,
-                    status_callback=lambda msg, progress=None, total=len(royalroad_urls): self.update_status_from_thread(msg, progress, total),
-                    start_from=start_from,
-                    end_at=options["end_at"],
-                    retry_locked=options["retry_locked"],
-                    audiobook_split_hours=options["split_hours"],
-                    book_style=options["book_style"],
-                    export_dir=options["export_dir"],
-                    export_audio_only=options["export_audio_only"],
-                    event_callback=self._on_event,
-                    **common,
-                )
+                if len(rr_queue):
+                    worked = True
+                    main.download_queue(
+                        rr_queue,
+                        status_callback=lambda msg, progress=None: self.update_status_from_thread(msg, progress, 1),
+                        start_from=start_from if first_round else None,
+                        end_at=options["end_at"] if first_round else None,
+                        range_first_only=True,
+                        retry_locked=options["retry_locked"],
+                        audiobook_split_hours=options["split_hours"],
+                        book_style=options["book_style"],
+                        export_dir=options["export_dir"],
+                        export_audio_only=options["export_audio_only"],
+                        event_callback=self._on_event,
+                        **common,
+                    )
+                rr_queue.close()
 
-            if patreon_urls and not self.stop_event.is_set():
-                main_patreon.download_patreon(
-                    patreon_urls,
-                    patreon_cookie,
-                    book_name=options["book_name"],
-                    status_callback=lambda msg, progress=None: self.update_status_from_thread(msg, progress, 1),
-                    **common,
-                )
-                if not self.stop_event.is_set():
-                    self._on_event("book_done", book="Patreon posts", finished=True, folder=None)
-                    self._on_event("queue_done", queue_total=1, failed=[], stopped_by_user=False)
+                patreon_urls = patreon_queue.close()
+                if patreon_urls and not self.stop_event.is_set():
+                    worked = True
+                    main_patreon.download_patreon(
+                        patreon_urls,
+                        self._run_patreon_cookie,
+                        book_name=options["book_name"],
+                        status_callback=lambda msg, progress=None: self.update_status_from_thread(msg, progress, 1),
+                        **common,
+                    )
+                    if not self.stop_event.is_set():
+                        self._on_event("book_done", book="Patreon posts", finished=True, folder=None)
+                        self._on_event("queue_done", queue_total=1, failed=[], stopped_by_user=False)
+
+                first_round = False
+                with self._queue_lock:
+                    # Anything added after these queues closed went into fresh ones.
+                    more = (self._rr_queue is not rr_queue and len(self._rr_queue)) or \
+                           (self._patreon_queue is not patreon_queue and len(self._patreon_queue))
+                    if not more:
+                        self._accepting = False
+                        break
+                if not worked:
+                    break
 
             completed = not self.stop_event.is_set()
             self.update_status_from_thread("DONE: Process completed (or stopped).", 1.0, len(urls))
@@ -1563,9 +1599,65 @@ class App(ctk.CTk):
             self.update_status_from_thread(f"CRITICAL ERROR: {e}", None, len(urls))
             self._on_event("book_failed", book=None, reason=str(e))
         finally:
+            with self._queue_lock:
+                self._accepting = False
             if completed:
                 save_gui_settings({"pending_run": None})
             self.after(0, self.reset_ui)
+
+    def add_to_running_queue(self, urls):
+        """Add books to the download that's running now - they're downloaded
+        after the ones already in line, with no further clicks."""
+        if not self._running or self.stop_event.is_set():
+            self.log("Nothing is running - press Start download.")
+            return
+        new, skipped, invalid = [], 0, 0
+        for url in urls:
+            url = url.strip()
+            if not url:
+                continue
+            if not main_patreon.is_patreon_url(url):
+                try:
+                    url = main.normalize_fiction_url(url)
+                except ValueError as e:
+                    self.log(f"Skipped: {e}")
+                    invalid += 1
+                    continue
+            key = library._key(url)
+            if key in self._queued_keys:
+                skipped += 1
+                continue
+            self._queued_keys.add(key)
+            new.append(url)
+        if any(main_patreon.is_patreon_url(u) for u in new) and not self._run_patreon_cookie:
+            self.log("Error: Patreon links need your Patreon session_id cookie - not added.")
+            new = [u for u in new if not main_patreon.is_patreon_url(u)]
+
+        with self._queue_lock:
+            if not self._accepting:
+                self.log("The download is just finishing - press Start download to run these.")
+                return
+            for url in new:
+                is_patreon = main_patreon.is_patreon_url(url)
+                queue = self._patreon_queue if is_patreon else self._rr_queue
+                if not queue.add(url):  # that round already finished: start a fresh one
+                    fresh = main.GrowingQueue([url])
+                    if is_patreon:
+                        self._patreon_queue = fresh
+                    else:
+                        self._rr_queue = fresh
+            in_line = len(self._rr_queue) + len(self._patreon_queue)
+
+        if new:
+            pending = load_gui_settings().get("pending_run") or {}
+            pending["urls"] = list(dict.fromkeys((pending.get("urls") or []) + new))
+            save_gui_settings({"pending_run": pending})
+            self.log(f"Added {len(new)} book(s) to the queue - they'll download after the current one(s)."
+                     + (f" ({skipped} already queued.)" if skipped else ""))
+        elif skipped:
+            self.log("Those books are already in the queue.")
+        elif not invalid:
+            self.log("Paste links in the Download box (or use the Library tab) to add books to the queue.")
 
     def update_status_from_thread(self, message, progress=None, total=1):
         self.after(0, lambda: self._update_ui(message, progress, total))

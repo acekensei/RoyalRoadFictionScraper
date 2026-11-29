@@ -1457,11 +1457,64 @@ def download_chapters(fiction, output_format="epub", enable_tts=False, status_ca
     return not stopped_early
 
 
+class GrowingQueue:
+    """A list of URLs that can be added to while download_queue works through
+    it. Once download_queue has run out of items it closes the queue under the
+    lock, so add() can never slip an item in after the loop decided it was done
+    - add() returns False then, and the caller starts a new round instead."""
+
+    def __init__(self, items=()):
+        self.items = list(items)
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def add(self, item):
+        with self.lock:
+            if self.closed:
+                return False
+            self.items.append(item)
+            return True
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            return list(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        return self.items[index]
+
+    def __iter__(self):
+        return iter(list(self.items))
+
+
+def _iterate_growing(items):
+    """Like enumerate(items), but also yields items appended while iterating.
+    For a GrowingQueue, the check-and-close at the end happens under its lock."""
+    index = 0
+    while True:
+        if isinstance(items, GrowingQueue):
+            with items.lock:
+                if index >= len(items.items):
+                    items.closed = True
+                    return
+                item = items.items[index]
+        else:
+            if index >= len(items):
+                return
+            item = items[index]
+        yield index, item
+        index += 1
+
+
 def download_queue(urls, output_format="epub", enable_tts=False, status_callback=None,
                     base_output_path=None, stop_event=None,
                     tts_voice=None, tts_rate=None, tts_pitch=None, start_from=None, ffmpeg_dir=None,
                     retry_locked=False, event_callback=None, end_at=None, audiobook_split_hours=0,
-                       book_style="whole", export_dir=None, export_audio_only=False):
+                       book_style="whole", export_dir=None, export_audio_only=False,
+                       range_first_only=False):
     """Download a list of fictions sequentially, prefixing log lines with queue position.
 
     Events (see download_chapters) are passed through with `position`/`queue_total`
@@ -1474,10 +1527,15 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
 
     An unexpected error in one fiction (disk full, permissions, ...) is logged
     and the queue moves on to the next one instead of aborting everything.
+
+    `urls` may grow while this runs (the app adds books to a running queue
+    through a GrowingQueue); they're picked up in order. With
+    `range_first_only`, start_from/end_at apply to the first fiction only and
+    added fictions download in full.
     """
-    total = len(urls)
     failed = []
-    for i, url in enumerate(urls):
+    for i, url in _iterate_growing(urls):
+        total = len(urls)
         if stop_event and stop_event.is_set():
             break
 
@@ -1515,11 +1573,11 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
                 tts_voice=tts_voice,
                 tts_rate=tts_rate,
                 tts_pitch=tts_pitch,
-                start_from=start_from,
+                start_from=start_from if (i == 0 or not range_first_only) else None,
                 ffmpeg_dir=ffmpeg_dir,
                 retry_locked=retry_locked,
                 event_callback=tracking_event if event_callback else None,
-                end_at=end_at,
+                end_at=end_at if (i == 0 or not range_first_only) else None,
                 audiobook_split_hours=audiobook_split_hours,
                 book_style=book_style,
                 export_dir=export_dir,
@@ -1543,6 +1601,7 @@ def download_queue(urls, output_format="epub", enable_tts=False, status_callback
                 except Exception as e:
                     print(f"Event callback failed for book_failed: {e}")
 
+    total = len(urls)
     if total > 1 and failed:
         message = f"{len(failed)} of {total} fiction(s) didn't finish - see the errors above:\n  " + "\n  ".join(failed)
         if status_callback:

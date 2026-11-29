@@ -85,6 +85,8 @@ Settings are on tabs on the left; the right side shows what's happening (current
 - **Patreon**: session cookie, book name and scheduled checks (see below).
 - **Notifications**: chimes and Windows desktop notifications when a chapter finishes (with narration on: once its audio is done), something fails, or a whole book/queue is done. Failures close together are combined into one notification, and clicking a "finished" notification opens the book's folder. Use **Test sounds and notification** to check they work (if no notification appears, Windows' Do Not Disturb/Focus may be on). Turn on **Minimize to the system tray** to tuck the app next to the clock while it works: hover the icon for progress, right-click to show it, stop the download or quit.
 
+While a download is running, the start button becomes **Add to queue**: paste more links and click it, or use **Load all into queue** / **Download all new chapters** / a book's **Update** on the Library tab, and those books are downloaded after the current ones with no further clicks (duplicates are ignored, and a chapter range only applies to the first book).
+
 If the app is closed (or crashes) mid-queue, a banner offers to **Resume** next time - already-downloaded chapters are skipped. After a run where something failed, a **Retry** button re-runs just those fictions (also re-checking chapters that looked patron-only). Everything you set (output folder, format, voice, notifications, light/dark theme, window size) is remembered next time.
 
 The app creates a folder named after each fiction (in the chosen output folder, or the app's own folder by default). Inside it you'll find:
